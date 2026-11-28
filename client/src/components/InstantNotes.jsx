@@ -1,7 +1,7 @@
 // Instant notes: quick private messages between teammates, one to one or in groups, with files,
 // delivered at once over the live connection (live.js), with who is online and typing. Never
 // sent by email.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api } from '../api.js';
 import { startCall, startMeeting } from '../calls.js';
 import { formatDate, formatSize } from '../format.js';
@@ -83,6 +83,22 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
   const [filter, setFilter] = useState('all'); // all | unread | groups
   const [replyTo, setReplyTo] = useState(null); // the note being answered
   const [picked, setPicked] = useState(null); // the note whose actions are showing (tap on phones)
+  const [editing, setEditing] = useState(null); // my note being edited in the box below
+  const [priority, setPriority] = useState(''); // '' | 'important' | 'urgent' for the next note
+  const [mentions, setMentions] = useState([]); // addresses @mentioned in the box
+  const [mentionQuery, setMentionQuery] = useState(null); // { q, start } while typing "@na"
+  const [forwarding, setForwarding] = useState(null); // the note being forwarded (picker open)
+  const [forwardQuery, setForwardQuery] = useState('');
+  const [pinIndex, setPinIndex] = useState(0);
+  const [toast, setToast] = useState('');
+  const pendingCaret = useRef(null);
+  useLayoutEffect(() => {
+    if (pendingCaret.current === null) return;
+    const at = pendingCaret.current;
+    pendingCaret.current = null;
+    textBox.current?.focus();
+    textBox.current?.setSelectionRange(at, at);
+  }, [text]);
   const bottom = useRef(null);
   const textBox = useRef(null);
   const picker = useRef(null);
@@ -156,6 +172,71 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
     setReplyTo(note);
     textBox.current?.focus();
   }
+  function startEdit(note) {
+    setPicked(null);
+    setReplyTo(null);
+    setEditing(note);
+    setText(note.text || '');
+    setPriority(note.priority || '');
+    setMentions(note.mentions || []);
+    setTimeout(() => textBox.current?.focus(), 0);
+  }
+  function cancelEdit() {
+    setEditing(null);
+    setText('');
+    setPriority('');
+    setMentions([]);
+  }
+  const flash = (message) => {
+    setToast(message);
+    setTimeout(() => setToast((current) => (current === message ? '' : current)), 2200);
+  };
+  async function togglePin(note) {
+    setPicked(null);
+    try {
+      replaceNote(await api(`/notes/${note.id}/pin`, { method: 'POST', body: { pinned: !note.pinned } }));
+      flash(note.pinned ? 'Unpinned' : 'Pinned to the top of this chat');
+    } catch (err) { setError(err.message); }
+  }
+  async function copyNote(note) {
+    setPicked(null);
+    try { await navigator.clipboard.writeText(note.text || ''); flash('Copied'); } catch { setError('Couldn’t copy on this device.'); }
+  }
+  async function forwardTo(note, t) {
+    setForwarding(null);
+    setForwardQuery('');
+    try {
+      await api('/notes', { method: 'POST', body: { ...(isGroup(t) ? { group: t.id } : { to: t.address }), forwardOf: note.id } });
+      flash(`Forwarded to ${isGroup(t) ? t.name : nameOf(t)}`);
+      loadThreads();
+    } catch (err) { setError(err.message); }
+  }
+  // "@Name" for an address, as typed in the box and shown in the note.
+  const mentionName = (address) => firstName(memberOf(address));
+  const mentionChoices = mentionQuery && isGroup(thread)
+    ? thread.members.filter((m) => m.address !== me && `${nameOf(m)} ${m.address}`.toLowerCase().includes(mentionQuery.q)).slice(0, 6)
+    : [];
+  function pickMention(member) {
+    const box = textBox.current;
+    const caret = box ? box.selectionStart : text.length;
+    const insert = `@${firstName(member)} `;
+    const next = text.slice(0, mentionQuery.start) + insert + text.slice(caret);
+    setText(next);
+    setMentions((list) => (list.includes(member.address) ? list : [...list, member.address]));
+    setMentionQuery(null);
+    // Put the caret after the name as soon as the new text is on screen (before the next key).
+    pendingCaret.current = mentionQuery.start + insert.length;
+  }
+  // A note's text with its @mentions highlighted (mine stand out more).
+  const withMentions = (n) => {
+    const list = (n.mentions || []).map((a) => ({ a, name: `@${mentionName(a)}` })).filter((m) => m.name.length > 1);
+    if (!list.length) return n.text;
+    const pattern = new RegExp(`(${list.map((m) => m.name.replace(/[.*+?^${}()|[\]\\]/g, '\\  const jumpTo = (id) => {')).join('|')})`, 'g');
+    return n.text.split(pattern).map((part, i) => {
+      const hit = list.find((m) => m.name === part);
+      return hit ? <span key={i} className={`note-mention ${hit.a === me ? 'me' : ''}`}>{part}</span> : part;
+    });
+  };
   const jumpTo = (id) => {
     const node = document.getElementById(`note-${id}`);
     if (!node) return;
@@ -198,7 +279,10 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
   useEffect(() => {
     const onKey = (e) => {
       if (e.key !== 'Escape') return;
-      if (picked) setPicked(null);
+      if (forwarding) setForwarding(null);
+      else if (mentionQuery) setMentionQuery(null);
+      else if (picked) setPicked(null);
+      else if (editing) cancelEdit();
       else if (replyTo) setReplyTo(null);
       else if (view === 'group-info') setView('chat');
       else if (view !== 'list') backToList();
@@ -206,7 +290,7 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [view, onClose, picked, replyTo]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [view, onClose, picked, replyTo, editing, forwarding, mentionQuery]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A note pushed while the panel is open: into the open conversation, or the list's preview.
   useEffect(() => {
@@ -236,6 +320,10 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
     setError('');
     setReplyTo(null);
     setPicked(null);
+    setEditing(null);
+    setPriority('');
+    setMentions([]);
+    setPinIndex(0);
     setNotes(await api(isGroup(t) ? `/notes?group=${encodeURIComponent(t.id)}` : `/notes?with=${encodeURIComponent(t.address)}`).catch((err) => { setError(err.message); return []; }));
     if (t.unread) {
       await markRead(t);
@@ -264,12 +352,26 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
 
   async function send(e) {
     e?.preventDefault();
-    if (busy || (!text.trim() && !files.length)) return;
+    if (busy || (!text.trim() && !files.length && !editing)) return;
     setBusy(true);
     setError('');
+    // Only people whose @Name is still in the text count as mentioned.
+    const stillMentioned = mentions.filter((a) => text.includes(`@${mentionName(a)}`));
     try {
+      if (editing) {
+        replaceNote(await api(`/notes/${editing.id}`, { method: 'PATCH', body: { text, mentions: stillMentioned, priority: priority || null } }));
+        setEditing(null);
+        setText('');
+        setPriority('');
+        setMentions([]);
+        return;
+      }
       const target = isGroup(thread) ? { group: thread.id } : { to: thread.address };
-      const body = { ...target, text, ...(replyTo && { replyTo: replyTo.id }), files: await Promise.all(files.map(async (f) => ({ name: f.name, type: f.type, data: await readBase64(f) }))) };
+      const body = {
+        ...target, text, ...(replyTo && { replyTo: replyTo.id }),
+        ...(priority && { priority }), ...(stillMentioned.length && { mentions: stillMentioned }),
+        files: await Promise.all(files.map(async (f) => ({ name: f.name, type: f.type, data: await readBase64(f) }))),
+      };
       const answer = await viaLive({ type: 'note', ...body }, '/notes', body);
       const note = answer.http || answer.note;
       lastTyping.current = 0;
@@ -277,6 +379,8 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
       setText('');
       setFiles([]);
       setReplyTo(null);
+      setPriority('');
+      setMentions([]);
       loadThreads();
     } catch (err) {
       setError(err.message);
@@ -443,6 +547,28 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
 
       {view === 'chat' && thread && (
         <>
+          {(() => {
+            const pinnedNotes = notes.filter((n) => n.pinned && !n.deleted).sort((a, b) => b.pinned.at.localeCompare(a.pinned.at));
+            if (!pinnedNotes.length) return null;
+            const shown = pinnedNotes[pinIndex % pinnedNotes.length];
+            return (
+              <div className="notes-pinned">
+                <button
+                  type="button"
+                  className="notes-pinned-main"
+                  title={pinnedNotes.length > 1 ? 'Show it, then the next pinned note' : 'Show the pinned note'}
+                  onClick={() => { jumpTo(shown.id); setPinIndex((i) => i + 1); }}
+                >
+                  <Icon name="pin" size={16} />
+                  <span>
+                    <strong>{pinnedNotes.length > 1 ? `Pinned ${(pinIndex % pinnedNotes.length) + 1} of ${pinnedNotes.length}` : 'Pinned'}</strong>
+                    <small>{shown.text || preview(shown)}</small>
+                  </span>
+                </button>
+                <button type="button" className="icon-btn" aria-label="Unpin" title="Unpin" onClick={() => togglePin(shown)}><Icon name="close" size={16} /></button>
+              </div>
+            );
+          })()}
           <div className="notes-list">
             {notes.length === 0 && (
               <div className="notes-hello">
@@ -470,7 +596,7 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                 {newDay && <div className="note-day"><span>{dayLine(n.at)}</span></div>}
                 <div
                   id={`note-${n.id}`}
-                  className={`note ${mine ? 'mine' : 'theirs'} ${n.deleted ? 'deleted' : ''} ${picked === n.id ? 'picked' : ''}`}
+                  className={`note ${mine ? 'mine' : 'theirs'} ${n.deleted ? 'deleted' : ''} ${picked === n.id ? 'picked' : ''} ${n.priority ? `prio-${n.priority}` : ''} ${(n.mentions || []).includes(me) ? 'mentions-me' : ''} ${editing?.id === n.id ? 'editing' : ''}`}
                   onClick={(e) => { if (!n.deleted && !e.target.closest('a, button')) setPicked((id) => (id === n.id ? null : n.id)); }}
                 >
                   {showName && <span className="note-sender" style={{ color: sender.color || 'var(--brand)' }}>{nameOf(sender)}</span>}
@@ -488,10 +614,20 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                       ))}
                       <span className="note-actions-sep" />
                       <button type="button" aria-label="Reply" title="Reply" onClick={() => answer(n)}><Icon name="reply" size={16} /></button>
+                      <button type="button" aria-label="Forward" title="Forward" onClick={() => { setPicked(null); setForwarding(n); }}><Icon name="forward" size={16} /></button>
+                      {n.text && <button type="button" aria-label="Copy text" title="Copy text" onClick={() => copyNote(n)}><Icon name="copy" size={16} /></button>}
+                      <button type="button" className={n.pinned ? 'on' : ''} aria-label={n.pinned ? 'Unpin' : 'Pin to the top'} title={n.pinned ? 'Unpin' : 'Pin to the top of this chat'} onClick={() => togglePin(n)}><Icon name="pin" size={16} /></button>
+                      {mine && n.text && <button type="button" aria-label="Edit" title="Edit" onClick={() => startEdit(n)}><Icon name="edit" size={16} /></button>}
                       {mine && <button type="button" className="danger" aria-label="Delete for everyone" title="Delete for everyone" onClick={() => removeNote(n)}><Icon name="trash" size={16} /></button>}
                     </div>
                   )}
-                  {n.text && <p>{n.text}</p>}
+                  {!n.deleted && (n.priority || n.forwarded) && (
+                    <span className="note-labels">
+                      {n.priority && <span className={`note-priority ${n.priority}`}><Icon name={n.priority === 'urgent' ? 'bell' : 'important'} size={12} />{n.priority === 'urgent' ? 'Urgent' : 'Important'}</span>}
+                      {n.forwarded && <span className="note-forwarded"><Icon name="forward" size={13} />Forwarded{n.forwarded.from !== me ? ` from ${firstName(memberOf(n.forwarded.from))}` : ''}</span>}
+                    </span>
+                  )}
+                  {n.text && <p>{withMentions(n)}</p>}
                   {n.files.map((f) =>
                     IMAGE.test(f.type) ? (
                       <a key={f.id} className="note-image" href={fileUrl(f)} target="_blank" rel="noreferrer">
@@ -506,7 +642,9 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                     ),
                   )}
                   <span className="note-time" title={mine && isGroup(thread) && seenBy(n).length ? `Seen by ${seenBy(n).join(', ')}` : undefined}>
+                    {n.pinned && <Icon name="pin" size={11} className="note-time-pin" />}
                     {formatDate(n.at)}
+                    {n.editedAt && ' · Edited'}
                     {mine && !isGroup(thread) && n.read && ' · Seen'}
                     {mine && isGroup(thread) && seenBy(n).length > 0 && ` · Seen by ${seenBy(n).length === thread.members.length - 1 ? 'everyone' : seenBy(n).length}`}
                   </span>
@@ -530,7 +668,34 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
             <div ref={bottom} />
           </div>
 
-          <form className="notes-compose" onSubmit={send}>
+          <form className={`notes-compose ${priority ? `prio-${priority}` : ''}`} onSubmit={send}>
+            {editing && (
+              <div className="notes-replying editing">
+                <Icon name="edit" size={16} />
+                <span>
+                  <strong>Editing your note</strong>
+                  <small>Enter saves · Esc cancels</small>
+                </span>
+                <button type="button" className="icon-btn" aria-label="Cancel editing" onClick={cancelEdit}><Icon name="close" size={16} /></button>
+              </div>
+            )}
+            {priority && (
+              <div className={`notes-priority-chip ${priority}`}>
+                <Icon name={priority === 'urgent' ? 'bell' : 'important'} size={14} />
+                {priority === 'urgent' ? 'Urgent: everyone in this chat also gets it in their notifications' : 'Marked Important'}
+                <button type="button" aria-label="Remove" onClick={() => setPriority('')}><Icon name="close" size={14} /></button>
+              </div>
+            )}
+            {mentionChoices.length > 0 && (
+              <div className="notes-mention-list" role="listbox" aria-label="Mention someone">
+                {mentionChoices.map((m, i) => (
+                  <button key={m.address} type="button" role="option" aria-selected={i === 0} className={i === 0 ? 'first' : ''} onMouseDown={(e) => e.preventDefault()} onClick={() => pickMention(m)}>
+                    <Avatar url={m.avatarUrl} person={m} color={m.color} size="sm" />
+                    <span className="notes-pick-text"><strong>{nameOf(m)}</strong><small>{m.address}</small></span>
+                  </button>
+                ))}
+              </div>
+            )}
             {replyTo && (
               <div className="notes-replying">
                 <Icon name="reply" size={16} />
@@ -558,6 +723,16 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                 <Icon name="attach" />
               </button>
               <input ref={picker} type="file" multiple hidden onChange={(e) => { addFiles(e.target.files); e.target.value = ''; }} />
+              <button
+                type="button"
+                className={`icon-btn notes-prio-btn ${priority}`}
+                onMouseDown={(e) => e.preventDefault()}
+                title={priority === 'urgent' ? 'Urgent (tap for normal)' : priority === 'important' ? 'Important (tap for Urgent)' : 'Mark as Important or Urgent'}
+                aria-label="Importance"
+                onClick={() => setPriority((p) => (p === '' ? 'important' : p === 'important' ? 'urgent' : ''))}
+              >
+                <Icon name={priority === 'urgent' ? 'bell' : 'important'} />
+              </button>
               <label className="sr-only" htmlFor="note-text">Note to {isGroup(thread) ? thread.name : nameOf(thread)}</label>
               <textarea
                 ref={textBox}
@@ -568,22 +743,58 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                 value={text}
                 onChange={(e) => {
                   setText(e.target.value);
+                  // "@" then a few letters in a group: suggest who to mention.
+                  const upto = e.target.value.slice(0, e.target.selectionStart);
+                  const typed = /(^|\s)@([\p{L}\p{N}._-]{0,30})$/u.exec(upto);
+                  setMentionQuery(typed && isGroup(thread) ? { q: typed[2].toLowerCase(), start: upto.length - typed[2].length - 1 } : null);
                   if (e.target.value && Date.now() - lastTyping.current > TYPING_EVERY_MS) {
                     lastTyping.current = Date.now();
                     notify(isGroup(thread) ? { type: 'typing', group: thread.id } : { type: 'typing', to: thread.address });
                   }
                 }}
                 onKeyDown={(e) => {
+                  if (mentionChoices.length && (e.key === 'Enter' || e.key === 'Tab')) {
+                    e.preventDefault();
+                    pickMention(mentionChoices[0]);
+                    return;
+                  }
                   if (e.key === 'Enter' && !e.shiftKey) send(e);
                 }}
               />
-              <button className="notes-send" disabled={busy || (!text.trim() && !files.length)} aria-label={busy ? 'Sending' : 'Send'} title="Send (Enter)">
-                <Icon name={busy ? 'refresh' : 'send'} size={19} className={busy ? 'spin' : ''} />
+              <button className="notes-send" disabled={busy || (!text.trim() && !files.length)} aria-label={busy ? 'Sending' : editing ? 'Save' : 'Send'} title={editing ? 'Save (Enter)' : 'Send (Enter)'}>
+                <Icon name={busy ? 'refresh' : editing ? 'check' : 'send'} size={19} className={busy ? 'spin' : ''} />
               </button>
             </div>
           </form>
         </>
       )}
+      {forwarding && (
+        <div className="notes-forward" role="dialog" aria-label="Forward note">
+          <div className="notes-forward-card">
+            <div className="notes-forward-head">
+              <strong>Forward to…</strong>
+              <button type="button" className="icon-btn" aria-label="Close" onClick={() => { setForwarding(null); setForwardQuery(''); }}><Icon name="close" size={18} /></button>
+            </div>
+            <p className="notes-forward-preview">{forwarding.text || preview(forwarding)}</p>
+            <label className="notes-search">
+              <Icon name="search" size={16} />
+              <input autoFocus placeholder="Search people and groups" value={forwardQuery} onChange={(e) => setForwardQuery(e.target.value)} />
+            </label>
+            <div className="notes-forward-list">
+              {(threads || [])
+                .filter((t) => `${isGroup(t) ? t.name : nameOf(t)} ${t.address || ''}`.toLowerCase().includes(forwardQuery.trim().toLowerCase()))
+                .map((t) => (
+                  <button key={keyOf(t)} type="button" onClick={() => forwardTo(forwarding, t)}>
+                    {isGroup(t) ? <GroupAvatar group={t} me={me} size="sm" /> : <Avatar url={t.avatarUrl} person={t} color={t.color} size="sm" />}
+                    <span className="notes-pick-text"><strong>{isGroup(t) ? t.name : nameOf(t)}</strong><small>{isGroup(t) ? `${t.members.length} people` : t.address}</small></span>
+                    <Icon name="send" size={16} />
+                  </button>
+                ))}
+            </div>
+          </div>
+        </div>
+      )}
+      {toast && <div className="notes-toast" role="status">{toast}</div>}
       {error && <div className="alert notes-error">{error}</div>}
     </aside>
   );

@@ -8,6 +8,7 @@ import { persistence } from './persist.js';
 import { noteEvents } from './mail-events.js';
 import { teammates } from './team.js';
 import { normalize } from './aliases.js';
+import { createNotification } from './notifications.js';
 
 const MAX_TEXT = 4000;
 const MAX_FILES = 5;
@@ -16,6 +17,7 @@ const KEEP = 10_000; // notes kept in all; the oldest go first
 const MAX_GROUP = 50; // people in one group
 const MAX_GROUP_NAME = 60;
 export const REACTIONS = ['👍', '❤️', '😂', '🎉', '✅'];
+const MAX_PINS = 10; // pinned notes in one chat
 
 export const notes = () => (db().instantNotes ||= []);
 export const groups = () => (db().noteGroups ||= []);
@@ -33,6 +35,12 @@ export const noteView = (n) => ({
   deleted: Boolean(n.deleted),
   replyTo: n.replyTo || null,
   reactions: n.deleted ? {} : n.reactions || {},
+  // Teams-style extras: edited, pinned to the top of the chat, importance, @mentions, forwarded.
+  editedAt: n.deleted ? null : n.editedAt || null,
+  pinned: n.deleted || !n.pinned ? null : { by: n.pinned.by, at: n.pinned.at },
+  priority: n.deleted ? null : n.priority || null,
+  mentions: n.deleted ? [] : n.mentions || [],
+  forwarded: n.deleted ? null : n.forwarded || null,
   // One to one: read by the other person. In a group: who has read it (not the sender).
   read: n.group ? (n.readBy || []).length > 0 : Boolean(n.readAt),
   ...(n.group && { readBy: n.readBy || [] }),
@@ -61,6 +69,77 @@ export function reactToNote(me, id, emoji) {
   save();
   noteEvents.emit('note-update', audience(note), noteView(note));
   return noteView(note);
+}
+
+const PRIORITIES = ['important', 'urgent'];
+const priorityOf = (value) => (PRIORITIES.includes(value) ? value : null);
+
+/** The people a note @mentions: only people who can see it (group members), never the sender. */
+function mentionsFor(note, list, me) {
+  if (!Array.isArray(list)) return [];
+  const can = new Set(audience(note));
+  return [...new Set(list.map((a) => normalize(a)))].filter((a) => a && a !== me && can.has(a)).slice(0, 20);
+}
+
+/** Change the text of one of my own notes (and who it mentions). Shown as "Edited". */
+export function editNote(me, id, input = {}) {
+  const note = visibleNote(me, id);
+  if (note.from !== me) throw new HttpError(403, 'You can only edit your own notes');
+  if (note.deleted) throw new HttpError(400, 'This note was deleted');
+  const text = String(input.text ?? '').trim().slice(0, MAX_TEXT);
+  if (!text && !(note.files || []).length) throw new HttpError(400, 'A note can’t be empty. Delete it instead.');
+  const before = new Set(note.mentions || []);
+  note.text = text;
+  if ('mentions' in input) note.mentions = mentionsFor(note, input.mentions, me);
+  if ('priority' in input) note.priority = priorityOf(input.priority);
+  note.editedAt = new Date().toISOString();
+  save();
+  noteEvents.emit('note-update', audience(note), noteView(note));
+  // Someone newly @mentioned by the edit hears about it, like a new mention.
+  tellMentioned(note, (note.mentions || []).filter((a) => !before.has(a)));
+  return noteView(note);
+}
+
+/** Pin a note to the top of its chat for everyone in it, or unpin it. */
+export function pinNote(me, id, pinned) {
+  const note = visibleNote(me, id);
+  if (note.deleted) throw new HttpError(400, 'This note was deleted');
+  if (pinned) {
+    const chat = note.group ? notes().filter(inGroup(note.group)) : notes().filter(between(note.from, note.to));
+    if (!note.pinned && chat.filter((n) => n.pinned && !n.deleted).length >= MAX_PINS) throw new HttpError(400, `Up to ${MAX_PINS} pinned notes in a chat. Unpin one first.`);
+    note.pinned ||= { by: me, at: new Date().toISOString() };
+  } else delete note.pinned;
+  save();
+  noteEvents.emit('note-update', audience(note), noteView(note));
+  return noteView(note);
+}
+
+const nameFor = (address) => teammates().find((p) => p.address === address)?.name || address;
+const chatKey = (note) => (note.group ? `group:${note.group}` : note.from);
+const groupNameOf = (note) => (note.group ? groups().find((g) => g.id === note.group)?.name || 'a group' : '');
+
+/** @mentioned people get a notification (bell, and phone/desktop via push). */
+function tellMentioned(note, people) {
+  for (const person of people) {
+    createNotification({
+      to: person, type: 'note-mention', actor: note.from,
+      title: `${nameFor(note.from)} mentioned you${note.group ? ` in ${groupNameOf(note)}` : ''}`,
+      body: String(note.text || '').slice(0, 200),
+      entity: { kind: 'note', id: note.id, chat: chatKey(note) },
+    });
+  }
+}
+
+/** An Urgent note also lands in the bell of everyone it's for, so it isn't missed. */
+function tellUrgent(note, skip) {
+  for (const person of audience(note).filter((a) => a !== note.from && !skip.includes(a))) {
+    createNotification({
+      to: person, type: 'note-urgent', actor: note.from,
+      title: `Urgent note from ${nameFor(note.from)}${note.group ? ` in ${groupNameOf(note)}` : ''}`,
+      body: String(note.text || '').slice(0, 200),
+      entity: { kind: 'note', id: note.id, chat: chatKey(note) },
+    });
+  }
 }
 
 /** Delete one of my own notes for everyone: its text and files go; a "deleted" marker stays. */
@@ -166,10 +245,26 @@ export async function createNote(me, input = {}) {
     to = normalize(input.to);
     if (to === me || !teammates().some((p) => p.address === to)) throw new HttpError(400, 'Choose someone from your team');
   }
-  const text = String(input.text || '').trim().slice(0, MAX_TEXT);
+  let text = String(input.text || '').trim().slice(0, MAX_TEXT);
   const fileInput = Array.isArray(input.files) ? input.files : [];
   if (fileInput.length > MAX_FILES) throw new HttpError(400, `Up to ${MAX_FILES} files in one note`);
-  if (!text && !fileInput.length) throw new HttpError(400, 'Write a note or attach a file');
+  // Forwarding: a note I can see, copied (with its files) into this chat, marked as forwarded.
+  let forwarded = null;
+  const copiedFiles = [];
+  if (input.forwardOf) {
+    const original = visibleNote(me, String(input.forwardOf));
+    if (original.deleted) throw new HttpError(400, 'That note was deleted');
+    forwarded = { from: original.from, at: original.at };
+    if (!text) text = original.text || '';
+    for (const f of original.files || []) {
+      const stored = await persistence().getFile(f.id);
+      if (!stored) continue;
+      const id = `note-${crypto.randomUUID()}`;
+      await persistence().putFile(id, f.type, stored.data);
+      copiedFiles.push({ id, name: f.name, type: f.type, size: f.size });
+    }
+  }
+  if (!text && !fileInput.length && !copiedFiles.length) throw new HttpError(400, 'Write a note or attach a file');
   // A reply quotes a note from the same conversation, kept short so the quote stays readable.
   let replyTo = null;
   if (input.replyTo) {
@@ -191,9 +286,17 @@ export async function createNote(me, input = {}) {
     files.push({ id, name: String(f.name || 'file').replace(/[\r\n"\\/]/g, '_').slice(0, 200), type, size: data.length });
   }
 
+  files.push(...copiedFiles);
+  const extras = {
+    ...(replyTo && { replyTo }),
+    ...(forwarded && { forwarded }),
+    ...(priorityOf(input.priority) && { priority: priorityOf(input.priority) }),
+  };
   const note = group
-    ? { id: crypto.randomUUID(), from: me, group: group.id, text, files, at: new Date().toISOString(), readBy: [], ...(replyTo && { replyTo }) }
-    : { id: crypto.randomUUID(), from: me, to, text, files, at: new Date().toISOString(), readAt: null, ...(replyTo && { replyTo }) };
+    ? { id: crypto.randomUUID(), from: me, group: group.id, text, files, at: new Date().toISOString(), readBy: [], ...extras }
+    : { id: crypto.randomUUID(), from: me, to, text, files, at: new Date().toISOString(), readAt: null, ...extras };
+  const mentions = mentionsFor(note, input.mentions, me);
+  if (mentions.length) note.mentions = mentions;
   notes().push(note);
   // Oldest notes go first once there are too many; their files go with them.
   for (const old of notes().splice(0, Math.max(0, notes().length - KEEP))) {
@@ -207,6 +310,8 @@ export async function createNote(me, input = {}) {
     fromName: sender?.name || '',
     ...(group && { groupName: group.name }),
   });
+  tellMentioned(note, note.mentions || []);
+  if (note.priority === 'urgent') tellUrgent(note, note.mentions || []);
   return noteView(note);
 }
 

@@ -131,3 +131,48 @@ test('notes can be reacted to, replied to with a quote, and deleted by their sen
   const history = await (await ben('/notes?with=amy@example.com')).json();
   assert.deepEqual(history.map((n) => [n.deleted, n.text]), [[true, ''], [false, 'Yes!']]);
 });
+
+test('Teams-style notes: edit, pin, importance, @mentions and forwarding', async () => {
+  const admin = await signIn(ADMIN);
+  for (const name of ['dee', 'eli', 'fay', 'gus']) {
+    await admin('/admin/aliases', { method: 'POST', body: JSON.stringify({ address: `${name}@example.com`, password: `${name}-password-1`, displayName: name[0].toUpperCase() + name.slice(1) }) });
+  }
+  const dee = await signIn({ email: 'dee@example.com', password: 'dee-password-1' });
+  const eli = await signIn({ email: 'eli@example.com', password: 'eli-password-1' });
+  const fay = await signIn({ email: 'fay@example.com', password: 'fay-password-1' });
+  const gus = await signIn({ email: 'gus@example.com', password: 'gus-password-1' });
+  const group = await (await dee('/notes/groups', { method: 'POST', body: JSON.stringify({ name: 'Launch', members: ['eli@example.com', 'fay@example.com'] }) })).json();
+
+  // An urgent note that @mentions Eli (and someone outside the group, who is ignored).
+  const urgent = await (await dee('/notes', { method: 'POST', body: JSON.stringify({ group: group.id, text: '@Eli please check the price', priority: 'urgent', mentions: ['eli@example.com', 'gus@example.com', 'dee@example.com'] }) })).json();
+  assert.deepEqual([urgent.priority, urgent.mentions], ['urgent', ['eli@example.com']]);
+  const eliBell = await (await eli('/notifications')).json();
+  const eliItems = Array.isArray(eliBell) ? eliBell : eliBell.items || eliBell.notifications || [];
+  assert.ok(eliItems.some((n) => n.type === 'note-mention' && /Dee mentioned you in Launch/.test(n.title)), 'Eli is told he was mentioned');
+  const fayBell = await (await fay('/notifications')).json();
+  const fayItems = Array.isArray(fayBell) ? fayBell : fayBell.items || fayBell.notifications || [];
+  assert.ok(fayItems.some((n) => n.type === 'note-urgent'), 'everyone else gets the urgent note in their bell');
+
+  // Only the sender edits; an edit is marked and can't empty a note.
+  assert.equal((await eli(`/notes/${urgent.id}`, { method: 'PATCH', body: JSON.stringify({ text: 'hacked' }) })).status, 403);
+  assert.equal((await dee(`/notes/${urgent.id}`, { method: 'PATCH', body: JSON.stringify({ text: '   ' }) })).status, 400);
+  const edited = await (await dee(`/notes/${urgent.id}`, { method: 'PATCH', body: JSON.stringify({ text: '@Eli @Fay please check the price', mentions: ['eli@example.com', 'fay@example.com'] }) })).json();
+  assert.equal(edited.text, '@Eli @Fay please check the price');
+  assert.ok(edited.editedAt);
+  assert.deepEqual(edited.mentions, ['eli@example.com', 'fay@example.com']);
+
+  // Anyone in the chat pins and unpins; outsiders can't.
+  const pinned = await (await fay(`/notes/${urgent.id}/pin`, { method: 'POST', body: JSON.stringify({ pinned: true }) })).json();
+  assert.equal(pinned.pinned.by, 'fay@example.com');
+  assert.equal((await gus(`/notes/${urgent.id}/pin`, { method: 'POST', body: JSON.stringify({ pinned: true }) })).status, 404);
+  const unpinned = await (await eli(`/notes/${urgent.id}/pin`, { method: 'POST', body: JSON.stringify({ pinned: false }) })).json();
+  assert.equal(unpinned.pinned, null);
+
+  // Forward a note with its file into a one-to-one chat; the copy's file opens for the new reader.
+  const withFile = await (await dee('/notes', { method: 'POST', body: JSON.stringify({ group: group.id, text: 'Price list', files: [{ name: 'prices.txt', type: 'text/plain', data: Buffer.from('A: 10').toString('base64') }] }) })).json();
+  const forwarded = await (await eli('/notes', { method: 'POST', body: JSON.stringify({ to: 'gus@example.com', forwardOf: withFile.id }) })).json();
+  assert.deepEqual([forwarded.text, forwarded.forwarded.from, forwarded.files.length], ['Price list', 'dee@example.com', 1]);
+  assert.notEqual(forwarded.files[0].id, withFile.files[0].id, 'the forwarded file is a copy');
+  assert.equal(await (await gus(`/notes/files/${forwarded.files[0].id}`)).text(), 'A: 10');
+  assert.equal((await gus('/notes', { method: 'POST', body: JSON.stringify({ to: 'eli@example.com', forwardOf: withFile.id }) })).status, 404, 'only notes you can see can be forwarded');
+});

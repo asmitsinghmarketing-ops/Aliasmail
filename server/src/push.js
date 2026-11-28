@@ -241,17 +241,29 @@ export function startPush() {
     const files = note.files?.length ? `${note.files.length === 1 ? 'A file' : `${note.files.length} files`}` : '';
     const sender = note.fromName || note.from;
     for (const recipient of to.filter((a) => a !== note.from)) {
+      // @mentioned, or marked Urgent: say so in the title, so it stands out on the lock screen.
+      const urgent = note.priority === 'urgent' ? 'Urgent · ' : '';
+      if ((note.mentions || []).includes(recipient)) {
+        void notify(recipient, 'notes', {
+          kind: 'note',
+          title: `${urgent}${sender} mentioned you${note.group ? ` in ${note.groupName || 'a group'}` : ''}`,
+          body: short(note.text || files || 'New note', 140),
+          url: `/?notes=${encodeURIComponent(note.group ? `group:${note.group}` : note.from)}`,
+          tag: `note-mention-${note.id}`,
+        });
+        continue;
+      }
       void notify(recipient, 'notes', note.group
         ? {
           kind: 'note',
-          title: note.groupName || 'Group note',
+          title: `${urgent}${note.groupName || 'Group note'}`,
           body: short(`${sender}: ${note.text || files || 'New note'}`, 140),
           url: `/?notes=${encodeURIComponent(`group:${note.group}`)}`,
           tag: `note-group-${note.group}`,
         }
         : {
           kind: 'note',
-          title: `Note from ${sender}`,
+          title: `${urgent}Note from ${sender}`,
           body: short(note.text || files || 'New note', 140),
           url: `/?notes=${encodeURIComponent(note.from)}`,
           tag: `note-${note.from}`,

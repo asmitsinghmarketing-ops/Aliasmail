@@ -8,7 +8,7 @@ import { persistence } from '../persist.js';
 import { personOf, teammates } from '../team.js';
 import { normalize } from '../aliases.js';
 import {
-  between, createGroup, createNote, deleteNote, groupFor, reactToNote, groupUnread, groups, groupView, inGroup, leaveGroup, markGroupRead, markNotesRead, noteView, notes, updateGroup,
+  between, createGroup, createNote, deleteNote, editNote, pinNote, groupFor, reactToNote, groupUnread, groups, groupView, inGroup, leaveGroup, markGroupRead, markNotesRead, noteView, notes, updateGroup,
 } from '../instant-notes.js';
 import { onlinePeople } from '../live.js';
 
@@ -84,6 +84,16 @@ router.post('/:id/react', (req, res) => {
 /** Delete one of my own notes for everyone. */
 router.delete('/:id', (req, res) => {
   res.json(deleteNote(personOf(req.user), req.params.id));
+});
+
+/** Edit one of my own notes: { text, mentions?, priority? }. */
+router.patch('/:id', (req, res) => {
+  res.json(editNote(personOf(req.user), req.params.id, req.body ?? {}));
+});
+
+/** Pin a note to the top of its chat for everyone, or unpin it: { pinned }. */
+router.post('/:id/pin', (req, res) => {
+  res.json(pinNote(personOf(req.user), req.params.id, Boolean(req.body?.pinned)));
 });
 
 /** Mark notes as read: from a teammate ({ with }) or in a group ({ group }). */
