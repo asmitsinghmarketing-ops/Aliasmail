@@ -3959,3 +3959,102 @@ tr:hover .copy-btn, .copy-btn:focus-visible { opacity: 1; }
 .notes-forward-list button > svg { color: var(--brand); opacity: .8; }
 
 .notes-toast { position: absolute; left: 50%; bottom: 84px; z-index: 25; translate: -50% 0; padding: 8px 14px; border-radius: 10px; background: #1f2937; color: #fff; font-size: 13px; font-weight: 600; box-shadow: 0 8px 20px rgb(15 23 42 / 25%); animation: toast-in .25s var(--ease-out) both; white-space: nowrap; }
+
+/* =====================================================================================
+   Instant notes, Teams-style layout: messages as cards with an avatar and a name/time header
+   (back-to-back messages grouped), own messages on the right in a tinted card, Chat / Files /
+   Pinned tabs, a "Type a message" box with tools underneath, and on wide screens the chat
+   list and the chat side by side.
+   ===================================================================================== */
+.notes-panel { background: #f5f6f8; }
+.notes-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.notes-panel.wide { width: min(1040px, calc(100vw - 72px)); flex-direction: row; }
+.notes-panel.wide .notes-side { flex: none; width: 320px; min-height: 0; display: flex; flex-direction: column; border-right: 1px solid #e3e6eb; background: #fbfbfc; }
+.notes-panel.wide .notes-side .notes-threads { flex: 1; min-height: 0; overflow-y: auto; background: transparent; }
+.notes-panel.wide .notes-side .notes-tools { background: #fbfbfc; }
+.notes-panel.wide .notes-side-head { min-height: 64px; }
+.notes-panel.wide .notes-main .notes-head > .icon-btn[aria-label="All notes"] { display: none; }
+.notes-pick-chat { flex: 1; display: grid; place-content: center; justify-items: center; gap: 8px; padding: 24px; text-align: center; }
+.notes-pick-icon { display: grid; place-items: center; width: 76px; height: 76px; border-radius: 22px; background: color-mix(in srgb, var(--brand) 10%, #fff); color: var(--brand); }
+.notes-pick-chat strong { font-size: 18px; }
+
+/* Chat list rows */
+.notes-thread { position: relative; gap: 12px; padding: 9px 10px; border-radius: 8px; }
+.notes-thread .avatar, .notes-thread .group-avatar { width: 40px; height: 40px; font-size: 15px; }
+.notes-thread.active { background: #fff; box-shadow: 0 1px 3px rgb(15 23 42 / 10%); }
+.notes-thread.active::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 0 3px 3px 0; background: var(--brand); }
+.notes-thread-top strong { font-size: 14px; }
+
+/* Tabs under the chat header */
+.notes-tabs { flex: none; display: flex; gap: 4px; padding: 0 14px; background: var(--surface); border-bottom: 1px solid #e3e6eb; }
+.notes-tabs button { position: relative; display: inline-flex; align-items: center; gap: 6px; height: 40px; padding: 0 10px; border: 0; background: none; color: #616771; font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer; }
+.notes-tabs button:hover { color: var(--text); }
+.notes-tabs button.on { color: var(--brand-dark); }
+.notes-tabs button.on::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 3px; border-radius: 3px 3px 0 0; background: var(--brand); }
+.notes-tab-count { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: #eef0f4; color: #616771; font-size: 11px; line-height: 18px; text-align: center; }
+.notes-side-tab { flex: 1; min-height: 0; overflow-y: auto; display: grid; align-content: start; gap: 6px; padding: 12px 14px 18px; }
+.notes-tab-empty { display: grid; justify-items: center; gap: 6px; margin-top: 48px; color: #8a909a; text-align: center; }
+.notes-tab-empty strong { color: var(--text); }
+.notes-file-row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border-radius: 10px; background: var(--surface); color: var(--text); text-decoration: none; box-shadow: 0 1px 2px rgb(15 23 42 / 6%); }
+.notes-file-row:hover { box-shadow: 0 2px 8px rgb(15 23 42 / 10%); }
+.notes-file-row img, .notes-file-icon { flex: none; width: 44px; height: 44px; border-radius: 8px; object-fit: cover; }
+.notes-file-icon { display: grid; place-items: center; background: #eef2fb; color: var(--brand); }
+.notes-file-row .notes-pick-text { flex: 1; min-width: 0; display: grid; line-height: 1.3; }
+.notes-file-row .notes-pick-text strong { overflow: hidden; font-size: 13.5px; text-overflow: ellipsis; white-space: nowrap; }
+.notes-file-row .notes-pick-text small { color: #8a909a; font-size: 12px; }
+.notes-file-row > svg { flex: none; color: #8a909a; }
+.notes-pin-row { display: flex; align-items: center; gap: 4px; padding: 4px 4px 4px 12px; border-left: 3px solid #f59f00; border-radius: 4px 10px 10px 4px; background: var(--surface); box-shadow: 0 1px 2px rgb(15 23 42 / 6%); }
+.notes-pin-row > button:first-child { flex: 1; min-width: 0; display: grid; gap: 2px; padding: 6px 0; border: 0; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.notes-pin-row strong { font-size: 12.5px; }
+.notes-pin-row strong small { margin-left: 6px; color: #8a909a; font-weight: 500; }
+.notes-pin-row span { overflow: hidden; font-size: 13.5px; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Messages: cards, avatar column, name/time header */
+.notes-list { gap: 0; padding: 14px 16px 18px; background: #f5f6f8; }
+.note-wrap { margin-top: 14px; }
+.note-wrap:first-child { margin-top: 0; }
+.note-wrap.follows { margin-top: 3px; }
+.note-row { display: flex; align-items: flex-start; gap: 10px; }
+.note-wrap.mine .note-row { justify-content: flex-end; }
+.note-avatar { flex: none; width: 32px; }
+.note-avatar .avatar { width: 32px; height: 32px; font-size: 13px; }
+.note, .note.mine, .note.theirs {
+  max-width: min(80%, 560px); gap: 4px; padding: 7px 12px 8px; border: 0; border-radius: 8px;
+  color: #242424; font-size: 14px; line-height: 1.45; box-shadow: 0 1px 2px rgb(15 23 42 / 9%);
+}
+.note.theirs { background: #fff; }
+.note.mine { background: color-mix(in srgb, var(--brand) 11%, #fff); }
+.note-wrap.follows .note.mine, .note-wrap.follows .note.theirs { border-radius: 8px; }
+.note-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; color: #6b717b; font-size: 11.5px; }
+.note-head strong { color: #242424; font-size: 12.5px; font-weight: 650; }
+.note-edited { font-style: italic; }
+.note-head-pin { align-self: center; color: #b07400; }
+.note-time, .note.mine .note-time { justify-self: start; color: #8a909a; font-size: 10.5px; opacity: 1; }
+.note.mine .note-time { justify-self: end; }
+.note.mine .note-file, .note.theirs .note-file { background: rgb(15 23 42 / 5%); }
+.note.mine .note-quote { background: rgb(255 255 255 / 70%); }
+.note.mine .note-mention { background: color-mix(in srgb, var(--brand) 16%, transparent); color: var(--brand-dark); }
+.note.mine .note-mention.me { background: #ffe8a3; color: #6b4500; }
+.note.mine .note-priority.important { background: #fff3bf; color: #8a5a00; }
+.note.mine .note-priority.urgent { background: #ffe3e3; color: #c92a2a; }
+.note.prio-important, .note.mine.prio-important { box-shadow: inset 3px 0 0 #f59f00, 0 1px 2px rgb(15 23 42 / 9%); }
+.note.prio-urgent, .note.mine.prio-urgent { box-shadow: inset 3px 0 0 #e03131, 0 1px 2px rgb(15 23 42 / 9%); }
+.note.mentions-me:not(.mine) { background: #fffaeb; }
+.note.picked, .note:hover { box-shadow: 0 2px 8px rgb(15 23 42 / 12%); }
+.note-reactions { margin-top: 2px; }
+.note-actions { bottom: calc(100% - 10px); }
+
+/* "Type a message": the text on top, tools in a row underneath, send on the right */
+.notes-compose { padding: 10px 14px max(12px, var(--safe-bottom)); border-top: 0; background: #f5f6f8; }
+.notes-compose-row {
+  display: grid; grid-template-columns: auto auto 1fr auto; align-items: center; gap: 2px 4px;
+  padding: 4px 6px 6px; border: 1px solid #dfe3e9; border-radius: 10px; background: #fff;
+  box-shadow: 0 1px 2px rgb(15 23 42 / 6%);
+}
+.notes-compose-row:focus-within { border-color: #dfe3e9; box-shadow: 0 1px 2px rgb(15 23 42 / 6%), inset 0 -2px 0 var(--brand); }
+.notes-compose-row textarea { grid-column: 1 / -1; grid-row: 1; width: 100%; min-height: 40px; padding: 8px 6px 4px; }
+.notes-compose-row > .icon-btn:first-of-type { grid-row: 2; grid-column: 1; }
+.notes-compose-row > .notes-prio-btn { grid-row: 2; grid-column: 2; }
+.notes-compose-row > .notes-send { grid-row: 2; grid-column: 4; width: 36px; height: 36px; border-radius: 8px; }
+.notes-compose-row .icon-btn { width: 34px; height: 34px; border-radius: 8px; color: #616771; }
+.notes-compose-row .icon-btn:hover { background: #f1f3f6; color: var(--text); }

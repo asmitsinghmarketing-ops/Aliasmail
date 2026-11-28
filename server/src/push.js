@@ -155,9 +155,9 @@ export const devicesOf = (person) => state().subscriptions.filter((s) => s.perso
 export const deviceFor = (person, endpoint) => state().subscriptions.find((s) => s.person === person && s.endpoint === endpoint);
 
 /** Send one notification to every device of `person` that wants this kind. */
-export async function notify(person, kind, payload) {
-  const targets = state().subscriptions.filter((s) => s.person === person && s[kind] !== false);
-  const nativeTargets = state().nativeSubscriptions.filter((s) => s.person === person && s[kind] !== false);
+export async function notify(person, kind, payload, { web = true, native = true } = {}) {
+  const targets = web ? state().subscriptions.filter((s) => s.person === person && s[kind] !== false) : [];
+  const nativeTargets = native ? state().nativeSubscriptions.filter((s) => s.person === person && s[kind] !== false) : [];
   if (!targets.length && !nativeTargets.length) return 0;
   // Native FCM delivery does not need VAPID. Keeping it independent means an Android call can
   // still ring even if browser-push key storage is temporarily unavailable.

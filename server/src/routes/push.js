@@ -55,14 +55,26 @@ router.patch('/native/device', (req, res) => {
 });
 
 /** A test notification to every device of the signed-in person. */
+const PHONE_TEST_DELAY_S = 8;
+
 router.post('/test', async (req, res) => {
-  const sent = await notify(personOf(req.user), 'mail', {
+  const payload = {
     kind: 'test',
     title: 'Nextspace notifications work',
-    body: 'You’ll be told about new mail and instant notes here.',
+    body: 'You’ll be told about new mail, notes and calls here, even when Nextspace is closed.',
     url: '/',
     tag: 'test',
-  });
+  };
+  const me = personOf(req.user);
+  // The Android app only shows notifications while it's in the background (open, it shows things
+  // itself). So the phone's test goes out a few seconds later, giving time to leave the app.
+  const phones = nativeDevicesOf(me).filter((s) => s.mail !== false);
+  if (phones.length && firebaseEnabled()) {
+    const browsers = await notify(me, 'mail', payload, { native: false });
+    setTimeout(() => { void notify(me, 'mail', payload, { web: false }); }, PHONE_TEST_DELAY_S * 1000).unref?.();
+    return res.json({ ok: true, sent: browsers + phones.length, phoneDelay: PHONE_TEST_DELAY_S });
+  }
+  const sent = await notify(me, 'mail', payload);
   if (!sent) {
     // Say exactly what's wrong, so it can be fixed without reading server logs.
     const me = personOf(req.user);

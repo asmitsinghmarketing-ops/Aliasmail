@@ -91,6 +91,8 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
   const [forwardQuery, setForwardQuery] = useState('');
   const [pinIndex, setPinIndex] = useState(0);
   const [toast, setToast] = useState('');
+  const [tab, setTab] = useState('chat'); // chat | files | pinned
+  const wide = useWide();
   const pendingCaret = useRef(null);
   useLayoutEffect(() => {
     if (pendingCaret.current === null) return;
@@ -324,6 +326,7 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
     setPriority('');
     setMentions([]);
     setPinIndex(0);
+    setTab('chat');
     setNotes(await api(isGroup(t) ? `/notes?group=${encodeURIComponent(t.id)}` : `/notes?with=${encodeURIComponent(t.address)}`).catch((err) => { setError(err.message); return []; }));
     if (t.unread) {
       await markRead(t);
@@ -400,8 +403,120 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
   const memberOf = (address) => (isGroup(thread) ? thread.members.find((m) => m.address === address) : null) || { address };
   const seenBy = (n) => (n.readBy || []).map((a) => nameOf(memberOf(a)));
 
+  const listHead = (
+    <>
+            <div className="notes-who notes-title">
+              <strong>Notes</strong>
+              <span className="muted small">Private to your team · never emailed</span>
+            </div>
+            {people.length >= 2 && (
+              <button type="button" className="icon-btn notes-call" aria-label="New group" title="New group" onClick={() => { setView('new-group'); setError(''); }}>
+                <Icon name="personAdd" />
+              </button>
+            )}
+            <button type="button" className="icon-btn notes-call" aria-label="New meeting with a link" title="New meeting with a link to share" onClick={() => startMeeting({ video: true }).catch((err) => setError(err.message))}>
+              <Icon name="videocam" />
+            </button>
+    </>
+  );
+  const listBody = (
+        <div className="notes-threads">
+          {threads?.length > 0 && (
+            <div className="notes-tools">
+              <label className="notes-search">
+                <Icon name="search" size={17} />
+                <input type="search" placeholder="Search people and groups" aria-label="Search conversations" value={query} onChange={(e) => setQuery(e.target.value)} />
+              </label>
+              <div className="notes-filters" role="group" aria-label="Show">
+                {[['all', 'All'], ['unread', `Unread${threads.some((t) => t.unread) ? ` · ${threads.filter((t) => t.unread).length}` : ''}`], ['groups', 'Groups']].map(([value, label]) => (
+                  <button key={value} type="button" aria-pressed={filter === value} className={filter === value ? 'on' : ''} onClick={() => setFilter(value)}>{label}</button>
+                ))}
+              </div>
+            </div>
+          )}
+          {!threads && <PeopleSkeleton />}
+          {threads?.length === 0 && <div className="muted notes-empty">Nobody else on your team yet. The admin adds people in the Admin console.</div>}
+          {threads?.length > 0 && !shownThreads.length && (
+            <div className="muted notes-empty">{query.trim() ? `Nobody matches “${query.trim()}”.` : filter === 'unread' ? 'You’re all caught up.' : 'No groups yet. Start one with the people button above.'}</div>
+          )}
+          {shownThreads.map((t) => (
+            <button key={keyOf(t)} type="button" className={`notes-thread ${t.unread ? 'unread' : ''} ${thread && keyOf(t) === keyOf(thread) ? 'active' : ''}`} onClick={() => open(t)}>
+              {isGroup(t) ? (
+                <GroupAvatar group={t} me={me} />
+              ) : (
+                <span className="presence-wrap">
+                  <Avatar url={t.avatarUrl} person={t} color={t.color} />
+                  {isOnline(t) && <span className="presence-dot" title="Online" />}
+                </span>
+              )}
+              <span className="notes-thread-text">
+                <span className="notes-thread-top">
+                  <strong>{isGroup(t) ? t.name : nameOf(t)}</strong>
+                  {t.last && <span className="muted small">{formatDate(t.last.at)}</span>}
+                </span>
+                <span className={`small notes-preview ${typingText(t) ? 'notes-typing' : 'muted'}`}>
+                  {typingText(t) || (t.last
+                    ? `${t.last.from === me ? 'You: ' : isGroup(t) ? `${firstName(t.members.find((m) => m.address === t.last.from) || { address: t.last.from })}: ` : ''}${preview(t.last)}`
+                    : isGroup(t) ? `${t.members.length} people · say hello` : 'Send the first note')}
+                </span>
+              </span>
+              {t.unread > 0 && <span className="notes-badge">{t.unread}</span>}
+            </button>
+          ))}
+        </div>
+  );
+
+  // Chat | Files | Pinned, like a Teams chat.
+  const sharedFiles = notes.filter((n) => !n.deleted).flatMap((n) => n.files.map((f) => ({ ...f, note: n })));
+  const pinnedList = notes.filter((n) => n.pinned && !n.deleted);
+  const tabsBar = (
+    <div className="notes-tabs" role="tablist" aria-label="Chat sections">
+      {[['chat', 'Chat', 0], ['files', 'Files', sharedFiles.length], ['pinned', 'Pinned', pinnedList.length]].map(([value, label, count]) => (
+        <button key={value} type="button" role="tab" aria-selected={tab === value} className={tab === value ? 'on' : ''} onClick={() => setTab(value)}>
+          {label}{count > 0 && <span className="notes-tab-count">{count}</span>}
+        </button>
+      ))}
+    </div>
+  );
+  const filesTab = (
+    <div className="notes-side-tab">
+      {!sharedFiles.length && <div className="notes-tab-empty"><Icon name="attach" size={30} /><strong>No files yet</strong><span className="muted small">Files shared in this chat show up here.</span></div>}
+      {sharedFiles.map((f) => (
+        <a key={f.id} className="notes-file-row" href={fileUrl(f, !IMAGE.test(f.type))} target={IMAGE.test(f.type) ? '_blank' : undefined} rel="noreferrer" download={IMAGE.test(f.type) ? undefined : f.name}>
+          {IMAGE.test(f.type) ? <img src={fileUrl(f)} alt="" loading="lazy" /> : <span className="notes-file-icon"><Icon name="attach" size={18} /></span>}
+          <span className="notes-pick-text">
+            <strong>{f.name}</strong>
+            <small>{formatSize(f.size)} · {f.note.from === me ? 'You' : nameOf(isGroup(thread) ? memberOf(f.note.from) : thread)} · {formatDate(f.note.at)}</small>
+          </span>
+          <Icon name="download" size={18} />
+        </a>
+      ))}
+    </div>
+  );
+  const pinnedTab = (
+    <div className="notes-side-tab">
+      {!pinnedList.length && <div className="notes-tab-empty"><Icon name="pin" size={30} /><strong>Nothing pinned</strong><span className="muted small">Pin a note from its menu to keep it here for everyone.</span></div>}
+      {pinnedList.map((n) => (
+        <div key={n.id} className="notes-pin-row">
+          <button type="button" onClick={() => { setTab('chat'); setTimeout(() => jumpTo(n.id), 80); }}>
+            <strong>{n.from === me ? 'You' : nameOf(isGroup(thread) ? memberOf(n.from) : thread)} <small>{formatDate(n.at)}</small></strong>
+            <span>{n.text || preview(n)}</span>
+          </button>
+          <button type="button" className="icon-btn" aria-label="Unpin" title="Unpin" onClick={() => togglePin(n)}><Icon name="close" size={16} /></button>
+        </div>
+      ))}
+    </div>
+  );
+
   return (
-    <aside className="notes-panel" role="dialog" aria-label="Instant notes">
+    <aside className={`notes-panel ${wide ? 'wide' : ''}`} role="dialog" aria-label="Instant notes">
+      {wide && (
+        <div className="notes-side">
+          <header className="notes-head notes-side-head">{listHead}</header>
+          {listBody}
+        </div>
+      )}
+      <div className="notes-main">
       <header className="notes-head">
         {view === 'chat' && thread ? (
           <>
@@ -454,73 +569,24 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
               <span className="muted small">{view === 'new-group' ? 'A private group for notes with several teammates.' : thread?.name}</span>
             </div>
           </>
-        ) : (
-          <>
-            <div className="notes-who notes-title">
-              <strong>Notes</strong>
-              <span className="muted small">Private to your team · never emailed</span>
-            </div>
-            {people.length >= 2 && (
-              <button type="button" className="icon-btn notes-call" aria-label="New group" title="New group" onClick={() => { setView('new-group'); setError(''); }}>
-                <Icon name="personAdd" />
-              </button>
-            )}
-            <button type="button" className="icon-btn notes-call" aria-label="New meeting with a link" title="New meeting with a link to share" onClick={() => startMeeting({ video: true }).catch((err) => setError(err.message))}>
-              <Icon name="videocam" />
-            </button>
-          </>
-        )}
+        ) : wide ? (
+          <div className="notes-who notes-title">
+            <strong>Chat</strong>
+            <span className="muted small">Private to your team · never emailed</span>
+          </div>
+        ) : listHead}
         <button type="button" className="icon-btn" aria-label="Close" onClick={onClose}>
           <Icon name="close" />
         </button>
       </header>
 
-      {view === 'list' && (
-        <div className="notes-threads">
-          {threads?.length > 0 && (
-            <div className="notes-tools">
-              <label className="notes-search">
-                <Icon name="search" size={17} />
-                <input type="search" placeholder="Search people and groups" aria-label="Search conversations" value={query} onChange={(e) => setQuery(e.target.value)} />
-              </label>
-              <div className="notes-filters" role="group" aria-label="Show">
-                {[['all', 'All'], ['unread', `Unread${threads.some((t) => t.unread) ? ` · ${threads.filter((t) => t.unread).length}` : ''}`], ['groups', 'Groups']].map(([value, label]) => (
-                  <button key={value} type="button" aria-pressed={filter === value} className={filter === value ? 'on' : ''} onClick={() => setFilter(value)}>{label}</button>
-                ))}
-              </div>
-            </div>
-          )}
-          {!threads && <PeopleSkeleton />}
-          {threads?.length === 0 && <div className="muted notes-empty">Nobody else on your team yet. The admin adds people in the Admin console.</div>}
-          {threads?.length > 0 && !shownThreads.length && (
-            <div className="muted notes-empty">{query.trim() ? `Nobody matches “${query.trim()}”.` : filter === 'unread' ? 'You’re all caught up.' : 'No groups yet. Start one with the people button above.'}</div>
-          )}
-          {shownThreads.map((t) => (
-            <button key={keyOf(t)} type="button" className={`notes-thread ${t.unread ? 'unread' : ''}`} onClick={() => open(t)}>
-              {isGroup(t) ? (
-                <GroupAvatar group={t} me={me} />
-              ) : (
-                <span className="presence-wrap">
-                  <Avatar url={t.avatarUrl} person={t} color={t.color} />
-                  {isOnline(t) && <span className="presence-dot" title="Online" />}
-                </span>
-              )}
-              <span className="notes-thread-text">
-                <span className="notes-thread-top">
-                  <strong>{isGroup(t) ? t.name : nameOf(t)}</strong>
-                  {t.last && <span className="muted small">{formatDate(t.last.at)}</span>}
-                </span>
-                <span className={`small notes-preview ${typingText(t) ? 'notes-typing' : 'muted'}`}>
-                  {typingText(t) || (t.last
-                    ? `${t.last.from === me ? 'You: ' : isGroup(t) ? `${firstName(t.members.find((m) => m.address === t.last.from) || { address: t.last.from })}: ` : ''}${preview(t.last)}`
-                    : isGroup(t) ? `${t.members.length} people · say hello` : 'Send the first note')}
-                </span>
-              </span>
-              {t.unread > 0 && <span className="notes-badge">{t.unread}</span>}
-            </button>
-          ))}
+      {view === 'list' && (wide ? (
+        <div className="notes-pick-chat">
+          <span className="notes-pick-icon"><Icon name="chat" size={34} /></span>
+          <strong>Your chats</strong>
+          <span className="muted small">Pick someone on the left to start chatting, or make a group.</span>
         </div>
-      )}
+      ) : listBody)}
 
       {view === 'new-group' && (
         <GroupForm
@@ -547,6 +613,10 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
 
       {view === 'chat' && thread && (
         <>
+          {tabsBar}
+          {tab === 'files' && filesTab}
+          {tab === 'pinned' && pinnedTab}
+          {tab === 'chat' && (<>
           {(() => {
             const pinnedNotes = notes.filter((n) => n.pinned && !n.deleted).sort((a, b) => b.pinned.at.localeCompare(a.pinned.at));
             if (!pinnedNotes.length) return null;
@@ -585,21 +655,33 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
             {notes.map((n, i) => {
               const mine = n.from === me;
               const newDay = !notes[i - 1] || new Date(notes[i - 1].at).toDateString() !== new Date(n.at).toDateString();
-              const showName = isGroup(thread) && !mine && (newDay || notes[i - 1]?.from !== n.from);
               // Back-to-back notes from the same person sit closer together, like one message.
               const follows = !newDay && notes[i - 1]?.from === n.from && new Date(n.at) - new Date(notes[i - 1].at) < 5 * 60_000;
               const sender = memberOf(n.from);
               const reactions = Object.entries(n.reactions || {}).filter(([, who]) => who.length);
               const quotedFrom = n.replyTo && (n.replyTo.from === me ? 'You' : nameOf(isGroup(thread) ? memberOf(n.replyTo.from) : thread));
               return (
-                <div key={n.id} className={`note-wrap ${follows ? 'follows' : ''}`}>
+                <div key={n.id} className={`note-wrap ${follows ? 'follows' : ''} ${mine ? 'mine' : 'theirs'}`}>
                 {newDay && <div className="note-day"><span>{dayLine(n.at)}</span></div>}
+                <div className="note-row">
+                {!mine && (
+                  <span className="note-avatar" aria-hidden="true">
+                    {!follows && <Avatar url={(isGroup(thread) ? sender : thread).avatarUrl} person={isGroup(thread) ? sender : thread} color={(isGroup(thread) ? sender : thread).color} size="sm" />}
+                  </span>
+                )}
                 <div
                   id={`note-${n.id}`}
                   className={`note ${mine ? 'mine' : 'theirs'} ${n.deleted ? 'deleted' : ''} ${picked === n.id ? 'picked' : ''} ${n.priority ? `prio-${n.priority}` : ''} ${(n.mentions || []).includes(me) ? 'mentions-me' : ''} ${editing?.id === n.id ? 'editing' : ''}`}
                   onClick={(e) => { if (!n.deleted && !e.target.closest('a, button')) setPicked((id) => (id === n.id ? null : n.id)); }}
                 >
-                  {showName && <span className="note-sender" style={{ color: sender.color || 'var(--brand)' }}>{nameOf(sender)}</span>}
+                  {!follows && (
+                    <div className="note-head">
+                      {!mine && <strong style={isGroup(thread) ? { color: sender.color || 'var(--brand)' } : undefined}>{isGroup(thread) ? nameOf(sender) : nameOf(thread)}</strong>}
+                      <time dateTime={n.at}>{formatDate(n.at)}</time>
+                      {n.editedAt && !n.deleted && <span className="note-edited">Edited</span>}
+                      {n.pinned && <Icon name="pin" size={12} className="note-head-pin" />}
+                    </div>
+                  )}
                   {n.replyTo && !n.deleted && (
                     <button type="button" className="note-quote" onClick={() => jumpTo(n.replyTo.id)}>
                       <strong>{quotedFrom}</strong>
@@ -641,13 +723,15 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                       </a>
                     ),
                   )}
-                  <span className="note-time" title={mine && isGroup(thread) && seenBy(n).length ? `Seen by ${seenBy(n).join(', ')}` : undefined}>
-                    {n.pinned && <Icon name="pin" size={11} className="note-time-pin" />}
-                    {formatDate(n.at)}
-                    {n.editedAt && ' · Edited'}
-                    {mine && !isGroup(thread) && n.read && ' · Seen'}
-                    {mine && isGroup(thread) && seenBy(n).length > 0 && ` · Seen by ${seenBy(n).length === thread.members.length - 1 ? 'everyone' : seenBy(n).length}`}
-                  </span>
+                  {(follows || (mine && (isGroup(thread) ? seenBy(n).length > 0 : n.read))) && (
+                    <span className="note-time" title={mine && isGroup(thread) && seenBy(n).length ? `Seen by ${seenBy(n).join(', ')}` : undefined}>
+                      {follows && n.pinned && <Icon name="pin" size={11} className="note-time-pin" />}
+                      {follows && formatDate(n.at)}
+                      {follows && n.editedAt && ' · Edited'}
+                      {mine && !isGroup(thread) && n.read && `${follows ? ' · ' : ''}Seen`}
+                      {mine && isGroup(thread) && seenBy(n).length > 0 && `${follows ? ' · ' : ''}Seen by ${seenBy(n).length === thread.members.length - 1 ? 'everyone' : seenBy(n).length}`}
+                    </span>
+                  )}
                   {reactions.length > 0 && (
                     <span className="note-reactions">
                       {reactions.map(([emoji, who]) => (
@@ -661,6 +745,7 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                       ))}
                     </span>
                   )}
+                </div>
                 </div>
                 </div>
               );
@@ -766,8 +851,10 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
               </button>
             </div>
           </form>
+          </>)}
         </>
       )}
+      </div>
       {forwarding && (
         <div className="notes-forward" role="dialog" aria-label="Forward note">
           <div className="notes-forward-card">
@@ -798,6 +885,20 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
       {error && <div className="alert notes-error">{error}</div>}
     </aside>
   );
+}
+
+/** True on screens wide enough for the chat list and the chat side by side. */
+function useWide() {
+  const query = '(min-width: 1100px)';
+  const [wide, setWide] = useState(() => window.matchMedia?.(query).matches ?? false);
+  useEffect(() => {
+    const list = window.matchMedia?.(query);
+    if (!list) return undefined;
+    const update = () => setWide(list.matches);
+    list.addEventListener('change', update);
+    return () => list.removeEventListener('change', update);
+  }, []);
+  return wide;
 }
 
 /** Choose teammates with ticks. */

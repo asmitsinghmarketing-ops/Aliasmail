@@ -25,8 +25,9 @@ export default function NotificationSettings() {
     setBusy(true);
     setMessage(null);
     try {
-      await fn();
-      if (done) setMessage({ tone: 'ok', text: done });
+      const result = await fn();
+      const text = typeof done === 'function' ? done(result) : done;
+      if (text) setMessage({ tone: 'ok', text });
       await load();
     } catch (err) {
       setMessage({ tone: 'error', text: err.message });
@@ -134,7 +135,9 @@ export default function NotificationSettings() {
                 <input type="checkbox" checked={state.calls !== false} disabled={busy} onChange={(e) => run(() => setKinds({ calls: e.target.checked }))} />
                 Incoming team calls
               </label>
-              <button type="button" className="btn btn-outline notify-test" disabled={busy} onClick={() => run(test, 'Test sent. It should appear in a moment.')}>
+              <button type="button" className="btn btn-outline notify-test" disabled={busy} onClick={() => run(test, (result) => (result?.phoneDelay
+                ? `Test on its way. Go to your home screen now: Android shows it in about ${result.phoneDelay} seconds, while Nextspace is in the background.`
+                : 'Test sent. It should appear in a moment.'))}>
                 <Icon name="send" size={18} /> Send a test
               </button>
             </>

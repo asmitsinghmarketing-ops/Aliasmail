@@ -33,8 +33,9 @@ public class NextspaceMessagingService extends FirebaseMessagingService {
             NativeCallsPlugin.forget(this, callId);
         } else {
             // Mail, notes and task changes already update their open in-app screens over the live
-            // connection. Only raise a system notification while Nextspace is not in front.
-            if (!MainActivity.isForeground()) {
+            // connection. Only raise a system notification while Nextspace is not in front, except
+            // the test, which is there to show what a notification looks like.
+            if (!MainActivity.isForeground() || "test".equals(kind)) {
                 CallNotifications.message(this, data.getOrDefault("title", "Nextspace"), data.getOrDefault("body", "You have a new notification"), data.getOrDefault("tag", kind));
             }
         }
