@@ -389,6 +389,21 @@ export function callWithPeer(callId, address, peerId) {
   return call;
 }
 
+/**
+ * Screen control: where a message from one window in a call goes. Both windows must be in the same
+ * live call, the sender's window must belong to the sender, and neither may be a guest (control
+ * is between teammates only). Returns the target's address, or null.
+ */
+export function controlTarget(callId, fromAddress, fromPeerId, toPeerId) {
+  const call = calls.get(String(callId || ''));
+  if (!call || call.status === 'ended') return null;
+  const from = call.peers.get(String(fromPeerId || ''));
+  const to = call.peers.get(String(toPeerId || ''));
+  if (!from || !to || from.address !== fromAddress || fromPeerId === toPeerId) return null;
+  if (isGuest(from.address) || isGuest(to.address)) return null;
+  return to.address;
+}
+
 /** Teammates in a call right now (guests have no account to watch a recording with). */
 export const teamIn = (call) => [...new Set(members(call).map((peer) => peer.address))];
 /** Everyone in a call right now, by name (guests included). */

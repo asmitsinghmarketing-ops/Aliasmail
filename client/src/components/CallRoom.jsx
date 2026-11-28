@@ -6,8 +6,8 @@ import { createPortal } from 'react-dom';
 import { Capacitor } from '@capacitor/core';
 import { api } from '../api.js';
 import {
-  admitGuest, canShareScreen, chooseDevice, clearNotice, hangUp, inviteToCall, meetingCode, meetingLink, react, REACTIONS,
-  resendChat, retryMicrophone, sendChat, setChatOpen, setRecording, sharePicture, toggleCamera, toggleHand, toggleMute, toggleScreen,
+  admitGuest, answerControl, canShareScreen, chooseDevice, clearNotice, hangUp, inviteToCall, meetingCode, meetingLink, react, REACTIONS,
+  requestControl, resendChat, retryMicrophone, sendChat, sendControlInput, setChatOpen, setRecording, sharePicture, stopControl, toggleCamera, toggleHand, toggleMute, toggleScreen,
 } from '../calls.js';
 import { createCallRecorder, downloadRecording, recordingSupported } from '../callRecording.js';
 import { createRecordingUpload } from '../recordingUpload.js';
@@ -499,6 +499,83 @@ function Gallery({ tiles, pinned, onPin }) {
     <div className={`nx-gallery count-${Math.min(tiles.length, 9)}`} ref={ref}>
       <div className="nx-gallery-inner" style={{ gap }}>
         {fit && tiles.map((tile) => <Tile key={tile.key} tile={tile} size={fit} pinned={pinned === tile.key} onPin={tile.ringing ? null : () => onPin(tile.key)} />)}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Screen control, the controller's side: a layer over the presenter's picture that turns your
+ * mouse and keyboard into their mouse and keyboard. Positions are sent as fractions of their
+ * screen (0..1), measured on the picture itself, not the black bars around it.
+ */
+function ControlSurface({ name, onStop }) {
+  const layer = useRef(null);
+  const pending = useRef(null);
+  const frame = useRef(0);
+  useEffect(() => { layer.current?.focus({ preventScroll: true }); }, []);
+  useEffect(() => () => cancelAnimationFrame(frame.current), []);
+
+  // Where on their screen the pointer is, or null over the bars beside the picture.
+  const spot = (event) => {
+    const video = layer.current?.parentElement?.querySelector('video');
+    if (!video || !video.videoWidth) return null;
+    const box = video.getBoundingClientRect();
+    const scale = Math.min(box.width / video.videoWidth, box.height / video.videoHeight);
+    const width = video.videoWidth * scale;
+    const height = video.videoHeight * scale;
+    const left = box.left + (box.width - width) / 2;
+    const top = box.top + (box.height - height) / 2;
+    const x = (event.clientX - left) / width;
+    const y = (event.clientY - top) / height;
+    if (x < 0 || y < 0 || x > 1 || y > 1) return null;
+    return { x: Math.round(x * 10000) / 10000, y: Math.round(y * 10000) / 10000 };
+  };
+  const move = (event) => {
+    const at = spot(event);
+    if (!at) return;
+    // At most one move per frame: smooth, without flooding the connection.
+    pending.current = at;
+    if (frame.current) return;
+    frame.current = requestAnimationFrame(() => {
+      frame.current = 0;
+      if (pending.current) sendControlInput({ t: 'move', ...pending.current });
+      pending.current = null;
+    });
+  };
+  const button = (type) => (event) => {
+    const at = spot(event);
+    if (!at) return;
+    event.preventDefault();
+    layer.current?.focus({ preventScroll: true });
+    if (type === 'down') event.currentTarget.setPointerCapture?.(event.pointerId);
+    sendControlInput({ t: type, b: event.button, ...at });
+  };
+  const key = (down) => (event) => {
+    if (event.repeat && !down) return;
+    event.preventDefault();
+    event.stopPropagation();
+    sendControlInput({ t: 'key', down, code: event.code, key: event.key, ctrl: event.ctrlKey, alt: event.altKey, meta: event.metaKey, shift: event.shiftKey });
+  };
+  return (
+    <div
+      ref={layer}
+      className="nx-control-layer"
+      tabIndex={0}
+      role="application"
+      aria-label={`Controlling ${name}’s screen. Your mouse and keyboard go to their computer.`}
+      onPointerMove={move}
+      onPointerDown={button('down')}
+      onPointerUp={button('up')}
+      onWheel={(event) => { sendControlInput({ t: 'wheel', dy: Math.round(event.deltaY), dx: Math.round(event.deltaX) }); }}
+      onContextMenu={(event) => event.preventDefault()}
+      onKeyDown={key(true)}
+      onKeyUp={key(false)}
+    >
+      <div className="nx-control-bar" onPointerDown={(event) => event.stopPropagation()}>
+        <span className="nx-control-dot" aria-hidden="true" />
+        <span>You’re controlling <b>{name}</b>’s screen</span>
+        <button type="button" className="nx-btn small danger" onClick={onStop}>Stop</button>
       </div>
     </div>
   );
@@ -1490,6 +1567,10 @@ export default function CallRoom({ state }) {
   const others = tiles.filter((tile) => !tile.isMe);
   const leading = others.find((tile) => tile.speaking) || others.find((tile) => tile.key === lastSpoke.current) || others[0] || selfTile;
   const solo = peers.length === 1 && !ringing.length;
+  const control = state.control;
+  const canRequestControl = Boolean(presenter && !presenter.isMe && !presenter.guest && !state.guest && (!control || control.role === 'controller'));
+  const asking = control?.role === 'controller' && control.status === 'asking' && control.peer === presenter?.id;
+  const controlling = control?.role === 'controller' && control.status === 'on' && control.peer === presenter?.id;
   const view = presenter ? 'present'
     : pinnedTile ? 'spotlight'
       : layout === 'spotlight' && tiles.length > 1 ? 'spotlight'
@@ -1668,9 +1749,21 @@ export default function CallRoom({ state }) {
   if (view === 'present') {
     stage = (
       <div className="nx-stage-split">
-        <div className="nx-screen">
+        <div className={`nx-screen ${controlling ? 'controlling' : ''}`}>
           <Video stream={presenter.screenStream} contain />
-          <span className="nx-screen-label"><Icon name="screenShare" size={15} />{presenter.name} is presenting</span>
+          <span className="nx-screen-label"><Icon name="screenShare" size={15} />{presenter.isMe ? 'You are presenting' : `${presenter.name} is presenting`}</span>
+          {canRequestControl && !controlling && (
+            <button
+              type="button"
+              className={`nx-control-ask ${asking ? 'asking' : ''}`}
+              onClick={() => (asking ? stopControl() : requestControl(presenter.id))}
+              title={asking ? 'Cancel the request' : `Ask ${presenter.name} to let you use their mouse and keyboard`}
+            >
+              <Icon name={asking ? 'hourglass' : 'mouse'} size={16} />
+              {asking ? `Waiting for ${presenter.name}… Cancel` : 'Request control'}
+            </button>
+          )}
+          {controlling && <ControlSurface name={presenter.name} onStop={stopControl} />}
         </div>
         <Filmstrip tiles={shownTiles} pinned={pinned} onPin={togglePin} />
       </div>
@@ -1723,6 +1816,19 @@ export default function CallRoom({ state }) {
         {recordStatus === 'saved' && <button type="button" className="nx-icon-btn" aria-label="Dismiss" onClick={() => setRecordStatus(null)}><Icon name="close" size={16} /></button>}
       </div>,
     );
+  }
+  if (control?.role === 'controlled' && control.status === 'incoming') {
+    toasts.push(
+      <div key="control-ask" className="nx-toast control" role="alertdialog" aria-label="Screen control request">
+        <Icon name="mouse" size={18} />
+        <span><b>{control.name}</b> wants to control your screen. They’ll be able to use your mouse and keyboard until you stop it.</span>
+        <button type="button" className="nx-btn small" onClick={() => answerControl(false)}>Deny</button>
+        <button type="button" className="nx-btn small primary" onClick={() => answerControl(true)}>Allow</button>
+      </div>,
+    );
+  }
+  if (control?.role === 'controlled' && control.status === 'on') {
+    toasts.push(<div key="control-on" className="nx-toast live danger" role="status"><Icon name="mouse" size={18} /><span><b>{control.name}</b> is controlling your screen</span><button type="button" className="nx-btn small danger" onClick={stopControl}>Stop</button></div>);
   }
   if (state.sharing) toasts.push(<div key="sharing" className="nx-toast live" role="status"><Icon name="screenShare" size={18} /><span>You’re presenting to everyone</span><button type="button" className="nx-btn small" onClick={toggleScreen}>Stop presenting</button></div>);
   if (tip) toasts.push(<div key="tip" className="nx-toast" role="status"><Icon name="info" size={18} /><span>{tip}</span><button type="button" className="nx-icon-btn" aria-label="Dismiss" onClick={() => setTip('')}><Icon name="close" size={17} /></button></div>);

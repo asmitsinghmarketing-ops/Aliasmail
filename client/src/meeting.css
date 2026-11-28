@@ -351,6 +351,27 @@
 .nx-toast.ok > svg { color: var(--nx-green); }
 .nx-toast.live { border-color: var(--nx-accent); background: #102a6b; }
 .nx-toast.live > svg { color: #8fb0ff; }
+
+/* ---------- screen control ---------- */
+.nx-control-ask {
+  position: absolute; z-index: 3; top: 12px; right: 12px; display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px;
+  border: 1px solid var(--nx-line-2); border-radius: 11px; background: rgb(20 20 22 / 88%); color: var(--nx-text); font: inherit; font-size: 13px; font-weight: 600;
+  backdrop-filter: blur(6px); transition: background-color .15s ease, border-color .15s ease;
+}
+.nx-control-ask:hover { border-color: #8fb0ff; background: #1c2333; }
+.nx-control-ask.asking { border-color: #f0b44c; color: #ffd58a; }
+.nx-screen.controlling { box-shadow: inset 0 0 0 3px #e5484d; }
+.nx-control-layer { position: absolute; inset: 0; z-index: 4; outline: none; cursor: default; touch-action: none; }
+.nx-control-bar {
+  position: absolute; top: 10px; left: 50%; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 10px; height: 40px; padding: 0 6px 0 14px;
+  border-radius: 12px; background: rgb(20 20 22 / 92%); color: #fff; font-size: 13px; white-space: nowrap; box-shadow: 0 8px 24px rgb(0 0 0 / 40%);
+  animation: nx-drop .3s var(--nx-ease); cursor: default;
+}
+.nx-control-dot { width: 9px; height: 9px; border-radius: 50%; background: #ff5d5d; box-shadow: 0 0 0 4px rgb(255 93 93 / 22%); animation: nx-breathe 1.4s ease-in-out infinite; }
+.nx-toast.control { border-color: #f0b44c; background: #2a2210; }
+.nx-toast.control > svg { color: #ffd58a; }
+.nx-toast.live.danger { border-color: #e5484d; background: #3a1214; }
+.nx-toast.live.danger > svg { color: #ff9a9d; }
 .nx-toast-muted > svg { color: #ff8a94; }
 .nx-chat-toast { width: 100%; font: inherit; cursor: pointer; }
 .nx-chat-toast .avatar { flex: none; width: 32px; height: 32px; font-size: 13px; }

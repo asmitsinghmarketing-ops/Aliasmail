@@ -30,4 +30,16 @@ contextBridge.exposeInMainWorld('nextspaceDesktop', Object.freeze({
     pendingOpen = null;
     return value;
   },
+  /** Screen control: a teammate in the call moves this computer's mouse and types, once allowed. */
+  control: Object.freeze({
+    available: () => ipcRenderer.invoke('desktop:control-available'),
+    start: (name) => ipcRenderer.invoke('desktop:control-start', name),
+    input: (event) => ipcRenderer.send('desktop:control-input', event),
+    stop: () => ipcRenderer.send('desktop:control-stop'),
+    onStopped(listener) {
+      const handler = () => listener();
+      ipcRenderer.on('desktop:control-stopped', handler);
+      return () => ipcRenderer.removeListener('desktop:control-stopped', handler);
+    },
+  }),
 }));

@@ -6,6 +6,7 @@ const {
   ipcMain, nativeImage, session, shell,
 } = require('electron');
 const { startUpdater } = require('./updater.cjs');
+const control = require('./control.cjs');
 
 const APP_URL = 'https://mail.nexternconsultancy.com';
 const APP_ORIGIN = new URL(APP_URL).origin;
@@ -136,7 +137,9 @@ function configurePermissions() {
         defaultId: 0,
         noLink: true,
       });
-      callback(choice.response === cancelId ? null : { video: sources[choice.response] });
+      const picked = choice.response === cancelId ? null : sources[choice.response];
+      control.rememberShare(picked);
+      callback(picked ? { video: picked } : null);
     } catch {
       callback(null);
     }
@@ -229,6 +232,20 @@ ipcMain.on('desktop:dismiss-call', (event, callId) => {
   if (trustedSender(event)) dismissCall(String(callId || ''));
 });
 
+// Screen control. Only Nextspace's own page can turn it on, and only after the person sharing
+// clicked Allow there; the always-on-top bar can stop it from anywhere.
+ipcMain.handle('desktop:control-available', (event) => (trustedSender(event) ? control.availability() : { ok: false, reason: 'unsupported' }));
+ipcMain.handle('desktop:control-start', (event, name) => (trustedSender(event) ? control.start(String(name || '').slice(0, 80)) : { ok: false, reason: 'unsupported' }));
+ipcMain.on('desktop:control-input', (event, input) => {
+  if (trustedSender(event)) control.input(input);
+});
+ipcMain.on('desktop:control-stop', (event) => {
+  if (trustedSender(event)) control.stop('remote');
+});
+control.onStop(() => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:control-stopped');
+});
+
 app.whenReady().then(() => {
   configurePermissions();
   createWindow();
@@ -238,5 +255,6 @@ app.whenReady().then(() => {
 app.on('activate', showMain);
 app.on('before-quit', () => {
   quitting = true;
+  control.stop('local');
 });
 app.on('window-all-closed', () => {});

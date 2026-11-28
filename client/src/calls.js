@@ -7,7 +7,7 @@
 // collide with what the other side is doing. Of each pair, one side (the larger id) starts things.
 import { api, LOGOUT_EVENT } from './api.js';
 import { createCloudflareSfu } from './cloudflareSfu.js';
-import { subscribe as subscribeLive } from './live.js';
+import { notify as notifyLive, subscribe as subscribeLive } from './live.js';
 import { canNativeScreenShare, startNativeScreenShare } from './nativeScreenShare.js';
 
 const SLOTS = ['audio', 'camera', 'screen'];
@@ -44,6 +44,8 @@ const IDLE = {
   hand: false,
   recording: false,
   guest: false, // joined with a meeting link, without an account
+  // Screen control: { role: 'controller' | 'controlled', peer, name, status: 'asking' | 'incoming' | 'on' }
+  control: null,
   micAvailable: true,
   localCamera: null,
   localScreen: null,
@@ -778,6 +780,9 @@ function letSleep() {
 }
 
 function tearDown() {
+  endControl();
+  stopControlLive?.();
+  stopControlLive = null;
   attempt++;
   rejoining = false;
   letSleep();
@@ -817,6 +822,9 @@ function applyCall(call, servers) {
   if (Array.isArray(servers) && servers.length) iceServers = servers;
   const others = call.peers.filter((peer) => peer.id !== state.me);
   const ids = new Set(others.map((peer) => peer.id));
+  // The other side of screen control left the call (or stopped presenting): control ends.
+  if (state.control && !ids.has(state.control.peer)) endControl();
+  else if (state.control?.role === 'controller' && !others.find((peer) => peer.id === state.control.peer)?.sharing) endControl();
   for (const id of [...connections.keys()]) if (!ids.has(id)) disconnect(id);
   for (const id of [...sfuMedia.keys()]) if (!ids.has(id)) sfuMedia.delete(id);
   set({ call, startedAt: state.startedAt || (others.length ? Date.now() : null) });
@@ -861,6 +869,7 @@ function enter({ call, peerId, iceServers: servers }, notice, via, { muted = fal
   set({ phase: 'in-call', call, me: peerId, notice, muted, hand: false, recording: false, guest: transport.guest, startedAt: null, speakerDevice: saved.audiooutput || 'default', cameraDevice: saved.videoinput });
   publishLocal();
   stopLive = transport.subscribe(onLive);
+  listenForControl();
   checkIn = setInterval(checkInNow, CHECK_IN_MS);
   networkSampler = setInterval(sampleNetwork, NETWORK_SAMPLE_MS);
   applyCall(call);
@@ -1046,7 +1055,135 @@ function stopScreen() {
   setChannel('screen', null);
   publishLocal();
   sendState();
+  if (state.control?.role === 'controlled') stopControl();
 }
+
+/* ---------------------------------- screen control ---------------------------------- */
+// A teammate watching your shared screen asks to control it; you allow it; their mouse and
+// keyboard over the picture go to your computer (the Nextspace desktop app on Windows does the
+// clicking and typing). Messages go over the live connection, checked by the server.
+
+let stopControlLive = null;
+let controlAskTimer = null;
+const desktopControl = () => window.nextspaceDesktop?.control || null;
+const sendControl = (to, payload) => notifyLive({ type: 'control', callId: state.call?.id, from: state.me, to, payload });
+
+const CONTROL_DENIED = {
+  declined: (name) => `${name} didn’t allow screen control.`,
+  'needs-desktop': (name) => `${name} is presenting from a browser. Screen control needs the Nextspace desktop app on their Windows PC.`,
+  window: (name) => `${name} is sharing one window. Screen control works when they share their whole screen.`,
+  'not-sharing': (name) => `${name} isn’t presenting their screen any more.`,
+  busy: (name) => `Someone else is already controlling ${name}’s screen.`,
+  unsupported: (name) => `${name}’s computer can’t be controlled from Nextspace.`,
+  timeout: (name) => `${name} didn’t answer the request to control their screen.`,
+};
+
+function listenForControl() {
+  stopControlLive?.();
+  stopControlLive = state.guest ? null : subscribeLive(onControl);
+}
+
+/** Control is over, whoever ended it (no message sent). */
+function endControl(notice) {
+  clearTimeout(controlAskTimer);
+  const was = state.control;
+  if (was?.role === 'controlled') desktopControl()?.stop();
+  if (was || notice) set({ control: null, ...(notice ? { notice } : {}) });
+}
+
+function onControl(message) {
+  if (message?.type !== 'control' || !state.call || message.callId !== state.call.id || message.to !== state.me) return;
+  const payload = message.payload || {};
+  const current = state.control;
+  const from = message.from;
+  const name = message.name || 'A teammate';
+  switch (payload.kind) {
+    case 'request': {
+      if (current) return sendControl(from, { kind: 'deny', reason: current.peer === from ? 'busy' : 'busy' });
+      if (!state.sharing) return sendControl(from, { kind: 'deny', reason: 'not-sharing' });
+      if (!desktopControl()) return sendControl(from, { kind: 'deny', reason: 'needs-desktop' });
+      set({ control: { role: 'controlled', peer: from, name, status: 'incoming' } });
+      return undefined;
+    }
+    case 'cancel':
+      if (current?.role === 'controlled' && current.peer === from) endControl();
+      return undefined;
+    case 'grant':
+      if (current?.role === 'controller' && current.peer === from && current.status === 'asking') {
+        clearTimeout(controlAskTimer);
+        set({ control: { ...current, status: 'on' } });
+      }
+      return undefined;
+    case 'deny':
+      if (current?.role === 'controller' && current.peer === from) endControl((CONTROL_DENIED[payload.reason] || CONTROL_DENIED.declined)(current.name || name));
+      return undefined;
+    case 'stop':
+      if (current?.peer === from) endControl(current.role === 'controller' ? `${current.name} took back control of their screen.` : `${name} stopped controlling your screen.`);
+      return undefined;
+    case 'input':
+      if (current?.role === 'controlled' && current.status === 'on' && current.peer === from) desktopControl()?.input(payload.e);
+      return undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** Ask the presenter (peer id) to let you control their screen. */
+export function requestControl(peerId) {
+  if (state.phase !== 'in-call' || state.control || state.guest) return;
+  const peer = state.peers.find((p) => p.id === peerId);
+  if (!peer || peer.guest) return;
+  set({ control: { role: 'controller', peer: peerId, name: peer.name || 'Your teammate', status: 'asking' } });
+  sendControl(peerId, { kind: 'request' });
+  clearTimeout(controlAskTimer);
+  controlAskTimer = setTimeout(() => {
+    if (state.control?.role !== 'controller' || state.control.status !== 'asking') return;
+    sendControl(peerId, { kind: 'cancel' });
+    endControl(CONTROL_DENIED.timeout(state.control.name));
+  }, 45_000);
+}
+
+/** You're presenting and a teammate asked: allow (the desktop app takes their input) or not. */
+export async function answerControl(allow) {
+  const current = state.control;
+  if (current?.role !== 'controlled' || current.status !== 'incoming') return;
+  if (!allow) {
+    sendControl(current.peer, { kind: 'deny', reason: 'declined' });
+    endControl();
+    return;
+  }
+  const desktop = desktopControl();
+  const started = desktop ? await desktop.start(current.name).catch(() => ({ ok: false, reason: 'unsupported' })) : { ok: false, reason: 'needs-desktop' };
+  if (state.control !== current) return; // they cancelled meanwhile
+  if (!started?.ok) {
+    sendControl(current.peer, { kind: 'deny', reason: started?.reason || 'unsupported' });
+    const local = { window: 'You’re sharing one window. Share your whole screen to let someone control it.', unsupported: 'Screen control works in the Nextspace desktop app for Windows.', 'not-sharing': 'Share your screen first.' };
+    endControl(local[started?.reason] || local.unsupported);
+    return;
+  }
+  set({ control: { ...current, status: 'on' } });
+  sendControl(current.peer, { kind: 'grant' });
+}
+
+/** Stop control: the controller gives it back, or the presenter takes it back. */
+export function stopControl() {
+  const current = state.control;
+  if (!current) return;
+  sendControl(current.peer, { kind: current.role === 'controller' && current.status === 'asking' ? 'cancel' : 'stop' });
+  endControl();
+}
+
+/** Controller: one mouse or keyboard event over the presenter's screen. */
+export function sendControlInput(event) {
+  const current = state.control;
+  if (current?.role !== 'controller' || current.status !== 'on') return;
+  sendControl(current.peer, { kind: 'input', e: event });
+}
+
+// The always-on-top "Stop" bar on the controlled computer.
+desktopControl()?.onStopped(() => {
+  if (state.control?.role === 'controlled') stopControl();
+});
 
 export async function toggleScreen() {
   if (screen) {

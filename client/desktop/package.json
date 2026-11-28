@@ -21,6 +21,7 @@
       "main.cjs",
       "preload.cjs",
       "updater.cjs",
+      "control.cjs",
       "package.json",
       "assets/**/*"
     ],

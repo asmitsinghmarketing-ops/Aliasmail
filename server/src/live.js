@@ -6,7 +6,8 @@ import config from './config.js';
 import { currentSession, endSessions } from './sessions.js';
 import { findAlias, typeOf } from './aliases.js';
 import { callEvents, mailEvents, noteEvents, notificationEvents } from './mail-events.js';
-import { personOf, teammates } from './team.js';
+import { nameOf, personOf, teammates } from './team.js';
+import { controlTarget } from './routes/calls.js';
 import { createNote, groups, markGroupRead, markNotesRead } from './instant-notes.js';
 import { describeError } from './errors.js';
 
@@ -15,6 +16,7 @@ const MAX_PAYLOAD = 72 * 1024 * 1024; // a note with five 10 MB files, base64
 const HEARTBEAT_MS = 25_000; // under the CDN's idle timeout
 const RECHECK_MS = 60_000; // a signed-out or disabled account is dropped within a minute
 const FLOOD = { messages: 60, perMs: 10_000 };
+const CONTROL_FLOOD = { messages: 800, perMs: 10_000 }; // pointer moves are sent ~30 times a second
 
 const sockets = new Map(); // address -> Set of open sockets
 
@@ -127,15 +129,26 @@ export function attachLive(server) {
     }, RECHECK_MS);
 
     let window = { start: Date.now(), count: 0 };
+    let controlWindow = { start: Date.now(), count: 0 };
     ws.on('message', async (raw) => {
-      if (Date.now() - window.start > FLOOD.perMs) window = { start: Date.now(), count: 0 };
-      if (++window.count > FLOOD.messages) return ws.close(4429, 'Too many messages');
       let message;
       try {
         message = JSON.parse(raw.toString());
       } catch {
         return;
       }
+      // Screen control: mouse and keyboard from one teammate to another in the same call. It's
+      // many small messages, so it has its own (higher) limit, and is only passed on, never stored.
+      if (message?.type === 'control') {
+        if (Date.now() - controlWindow.start > CONTROL_FLOOD.perMs) controlWindow = { start: Date.now(), count: 0 };
+        if (++controlWindow.count > CONTROL_FLOOD.messages) return;
+        if (String(raw).length > 2048) return;
+        const to = controlTarget(message.callId, who, message.from, message.to);
+        if (to) sendTo(to, { type: 'control', callId: message.callId, from: message.from, to: message.to, name: nameOf(who), payload: message.payload });
+        return;
+      }
+      if (Date.now() - window.start > FLOOD.perMs) window = { start: Date.now(), count: 0 };
+      if (++window.count > FLOOD.messages) return ws.close(4429, 'Too many messages');
       const ref = message?.ref;
       try {
         if (message.type === 'ping') {
