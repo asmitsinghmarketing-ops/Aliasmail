@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { fetchRemembered, lastSeen } from '../api.js';
 import { disable, enable, installed, isIos, setKinds, status, supported, test } from '../notifications.js';
+import { openNativeFullScreenSettings, requestNativeBatteryExemption } from '../nativeCalls.js';
 import Icon from './Icon.jsx';
 import { TextSkeleton } from './Loading.jsx';
 
@@ -13,6 +14,12 @@ export default function NotificationSettings() {
 
   const load = () => fetchRemembered('push-status', status).then(setState).catch((err) => setMessage({ tone: 'error', text: err.message }));
   useEffect(() => { load(); }, []);
+  // Coming back from Android's settings screens: show what changed.
+  useEffect(() => {
+    const onShow = () => { if (document.visibilityState === 'visible') load(); };
+    document.addEventListener('visibilitychange', onShow);
+    return () => document.removeEventListener('visibilitychange', onShow);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const run = async (fn, done) => {
     setBusy(true);
@@ -76,6 +83,32 @@ export default function NotificationSettings() {
               </button>
             )}
           </div>
+
+          {state.native && state.on && state.serverReady === false && (
+            <div className="alert">
+              The server isn’t connected to Firebase yet, so it can’t wake this app while it’s closed. Ask your administrator to set
+              FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY on the server.
+            </div>
+          )}
+
+          {state.native && state.on && (state.fullScreen === false || state.batteryRestricted) && (
+            <div className="notify-fix">
+              <strong><Icon name="call" size={18} /> Calls when Nextspace is closed</strong>
+              <p className="muted small">Android needs these so a call rings and fills the screen even when the app is closed or the phone is locked.</p>
+              {state.batteryRestricted && (
+                <div className="notify-fix-row">
+                  <span>Let Nextspace run in the background <span className="muted small">(battery: Unrestricted)</span></span>
+                  <button type="button" className="btn btn-outline" onClick={() => requestNativeBatteryExemption().catch(() => {})}>Allow</button>
+                </div>
+              )}
+              {state.fullScreen === false && (
+                <div className="notify-fix-row">
+                  <span>Show incoming calls full screen</span>
+                  <button type="button" className="btn btn-outline" onClick={() => openNativeFullScreenSettings().catch(() => {})}>Allow</button>
+                </div>
+              )}
+            </div>
+          )}
 
           {state.permission === 'denied' && (
             <p className="muted small">

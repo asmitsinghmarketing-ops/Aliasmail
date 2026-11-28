@@ -40,10 +40,56 @@ public class NativeCallsPlugin extends Plugin {
     static final String UPDATE_VERIFIED = "update_verified";
     private static WeakReference<NativeCallsPlugin> active = new WeakReference<>(null);
 
+    static final String SERVER_URL = "server_url";
+    private static final String DEFAULT_SERVER = "https://mail.nexternconsultancy.com";
+
     @Override
     public void load() {
         active = new WeakReference<>(this);
+        // Remember where Nextspace is served from, for answering a call while the app is closed.
+        try {
+            String url = getBridge().getServerUrl();
+            if (url != null && url.startsWith("https://")) getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(SERVER_URL, url).apply();
+        } catch (RuntimeException ignored) { }
         if (MainActivity.isForeground()) emitPending();
+    }
+
+    /** The queued answer for this call is no longer needed (handled, or the call ended). */
+    static void forget(Context context, String callId) {
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (callId.equals(prefs.getString(CALL_ID, ""))) prefs.edit().remove(ACTION).remove(CALL_ID).apply();
+    }
+
+    /**
+     * Answer a call from outside the app (the notification's Decline button), with the app's own
+     * sign-in cookie. Returns true when the server took it. Runs on a background thread.
+     */
+    static boolean respond(Context context, String callId, String answer) {
+        java.net.HttpURLConnection connection = null;
+        try {
+            String base = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(SERVER_URL, DEFAULT_SERVER);
+            if (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+            String cookie = android.webkit.CookieManager.getInstance().getCookie(base);
+            if (cookie == null || cookie.isEmpty()) return false;
+            java.net.URL url = new java.net.URL(base + "/api/calls/" + java.net.URLEncoder.encode(callId, "UTF-8") + "/respond");
+            connection = (java.net.HttpURLConnection) url.openConnection();
+            connection.setRequestMethod("POST");
+            connection.setConnectTimeout(8000);
+            connection.setReadTimeout(8000);
+            connection.setDoOutput(true);
+            connection.setRequestProperty("Content-Type", "application/json");
+            connection.setRequestProperty("X-Requested-With", "AliasMail");
+            connection.setRequestProperty("Cookie", cookie);
+            byte[] body = ("{\"answer\":\"" + answer + "\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            try (java.io.OutputStream out = connection.getOutputStream()) { out.write(body); }
+            int status = connection.getResponseCode();
+            // 404: the call already ended, which is as good as declined.
+            return (status >= 200 && status < 300) || status == 404;
+        } catch (Exception error) {
+            return false;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
     }
 
     static void saveToken(Context context, String token) {
@@ -103,9 +149,18 @@ public class NativeCallsPlugin extends Plugin {
         return Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
     }
 
+    private boolean batteryRestricted() {
+        if (Build.VERSION.SDK_INT < 23) return false;
+        android.os.PowerManager power = (android.os.PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+        return power != null && !power.isIgnoringBatteryOptimizations(getContext().getPackageName());
+    }
+
     private void tokenResult(PluginCall call) {
         JSObject result = new JSObject();
         result.put("permission", allowed() ? "granted" : "prompt");
+        // What can still stop calls ringing while Nextspace is closed.
+        result.put("fullScreen", CallNotifications.canUseFullScreen(getContext()));
+        result.put("batteryRestricted", batteryRestricted());
         String saved = getContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(TOKEN, "");
         if (!saved.isEmpty()) result.put("token", saved);
         try {
@@ -163,6 +218,45 @@ public class NativeCallsPlugin extends Plugin {
     public void dismiss(PluginCall call) {
         String callId = call.getString("callId", "");
         ((NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE)).cancel(CallNotifications.id(callId));
+        CallRinger.stop(callId);
+        call.resolve();
+    }
+
+    /** Ring with the phone's ringtone while the incoming-call panel is open in the app. */
+    @PluginMethod
+    public void startRinging(PluginCall call) {
+        CallRinger.start(getContext(), call.getString("callId", ""));
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void stopRinging(PluginCall call) {
+        String callId = call.getString("callId", "");
+        if (callId.isEmpty()) CallRinger.stop(); else CallRinger.stop(callId);
+        call.resolve();
+    }
+
+    /** Android 14+: let calls fill the screen (the system setting for this app). */
+    @PluginMethod
+    public void openFullScreenSettings(PluginCall call) {
+        Intent intent = Build.VERSION.SDK_INT >= 34
+            ? new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:" + getContext().getPackageName()))
+            : new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, getContext().getPackageName());
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try { getContext().startActivity(intent); } catch (RuntimeException error) {
+            getContext().startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getContext().getPackageName())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        }
+        call.resolve();
+    }
+
+    /** Ask Android not to put Nextspace to sleep, so calls and notes arrive while it's closed. */
+    @PluginMethod
+    public void requestBatteryExemption(PluginCall call) {
+        try {
+            getContext().startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getContext().getPackageName())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        } catch (RuntimeException error) {
+            getContext().startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getContext().getPackageName())).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        }
         call.resolve();
     }
 

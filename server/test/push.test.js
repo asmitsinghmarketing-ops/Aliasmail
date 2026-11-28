@@ -109,3 +109,37 @@ test('installed Android apps receive native call pushes and keep independent pre
   push.unsubscribeNative('nina@example.com', token);
   assert.equal(push.nativeDeviceFor('nina@example.com', token), undefined);
 });
+
+test('the Android app re-registering keeps its choices, and another account on the phone starts fresh', () => {
+  const token = `native:${'b'.repeat(80)}`;
+  push.subscribeNative('nina@example.com', { token });
+  push.updateNativeDevice('nina@example.com', token, { mail: false });
+  // Every app start sends the token again: Nina's "no mail" choice stays.
+  push.subscribeNative('nina@example.com', { token, device: 'Chrome on Android' });
+  assert.equal(push.nativeDeviceFor('nina@example.com', token).mail, false);
+  assert.equal(push.nativeDeviceFor('nina@example.com', token).calls, true);
+  // Signing in as someone else on the phone moves the token to them, with everything on.
+  push.subscribeNative('omar@example.com', { token });
+  assert.equal(push.nativeDeviceFor('nina@example.com', token), undefined);
+  assert.equal(push.nativeDeviceFor('omar@example.com', token).mail, true);
+  push.unsubscribeNative('omar@example.com', token);
+});
+
+test('a call that stops ringing tells the Android app, and only phones that take calls', async () => {
+  const { callEvents } = await import('../src/mail-events.js');
+  const token = `native:${'c'.repeat(80)}`;
+  push.subscribeNative('pia@example.com', { token });
+  push.subscribe('pia@example.com', device(9));
+  sent.length = 0;
+  nativeSent.length = 0;
+  callEvents.emit('ended', 'pia@example.com', { id: 'call-9', status: 'cancelled' });
+  await flush();
+  assert.deepEqual(nativeSent.map((item) => [item.token, item.kind, item.callId]), [[token, 'call-ended', 'call-9']]);
+  assert.equal(sent.length, 0, 'browsers close their own call notification');
+
+  push.updateNativeDevice('pia@example.com', token, { calls: false });
+  nativeSent.length = 0;
+  callEvents.emit('ended', 'pia@example.com', { id: 'call-10', status: 'missed' });
+  await flush();
+  assert.equal(nativeSent.length, 0);
+});

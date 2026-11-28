@@ -38,12 +38,14 @@ const dataValues = (payload) => Object.fromEntries(Object.entries(payload || {})
 
 export async function sendFirebase(token, payload) {
   if (!firebaseEnabled()) return false;
-  const call = payload?.kind === 'call';
+  const call = payload?.kind === 'call' || payload?.kind === 'call-ended';
+  // Every message is high priority: each one shows a notification (or stops a ringing call), and
+  // normal priority is held back until the phone wakes up, so notes and mail arrived late.
   const body = JSON.stringify({
     message: {
       token,
       data: dataValues(payload),
-      android: { priority: call ? 'HIGH' : 'NORMAL', ttl: call ? '90s' : '3600s', collapse_key: String(payload?.tag || payload?.kind || 'nextspace').slice(0, 64) },
+      android: { priority: 'HIGH', ttl: call ? '90s' : '3600s', collapse_key: String(payload?.tag || payload?.kind || 'nextspace').slice(0, 64) },
     },
   });
   let lastError;

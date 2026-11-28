@@ -77,7 +77,22 @@ final class CallNotifications {
             .setTimeoutAfter(90_000)
             .setContentIntent(open).setFullScreenIntent(open, true)
             .setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, decline, accept));
-        context.getSystemService(NotificationManager.class).notify(id(callId), notification.build());
+        Notification built = notification.build();
+        // Ring like a phone call: the sound repeats until it's answered, declined or ended,
+        // instead of playing once like a message.
+        built.flags |= Notification.FLAG_INSISTENT;
+        context.getSystemService(NotificationManager.class).notify(id(callId), built);
+    }
+
+    /** The call stopped ringing (answered elsewhere, declined, missed or cancelled). */
+    static void cancel(Context context, String callId) {
+        context.getSystemService(NotificationManager.class).cancel(id(callId));
+    }
+
+    /** Whether Android lets the call fill the screen over the lock screen (Android 14 asks the user). */
+    static boolean canUseFullScreen(Context context) {
+        if (Build.VERSION.SDK_INT < 34) return true;
+        return context.getSystemService(NotificationManager.class).canUseFullScreenIntent();
     }
 
     static Notification ongoingNotification(Context context, String callId, String title, boolean video, long startedAt) {
@@ -101,13 +116,18 @@ final class CallNotifications {
         context.getSystemService(NotificationManager.class).notify(id(callId), ongoingNotification(context, callId, title, video, startedAt));
     }
 
-    static void message(Context context, String title, String body) {
+    /** Mail, notes and tasks. One notification per tag (a conversation, an email), so a new note
+     *  doesn't wipe out the email notification before it. */
+    static void message(Context context, String title, String body, String tag) {
         channels(context);
+        int notificationId = 40001 + Math.abs((tag == null || tag.isEmpty() ? "nextspace" : tag).hashCode() % 900);
         Intent intent = new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent open = PendingIntent.getActivity(context, 40001, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent open = PendingIntent.getActivity(context, notificationId, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         NotificationCompat.Builder notification = new NotificationCompat.Builder(context, MESSAGES)
             .setSmallIcon(R.drawable.ic_notification_nextspace).setContentTitle(title).setContentText(body)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT).setAutoCancel(true).setContentIntent(open);
-        context.getSystemService(NotificationManager.class).notify(40001, notification.build());
+            .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH).setAutoCancel(true).setContentIntent(open);
+        context.getSystemService(NotificationManager.class).notify(notificationId, notification.build());
     }
 }

@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { api } from '../api.js';
 import { callState, joinCall, watchCall } from '../calls.js';
 import { subscribe } from '../live.js';
-import { dismissNativeCall, nativeCallsAvailable, watchNativeCallActions } from '../nativeCalls.js';
+import { dismissNativeCall, nativeCallsAvailable, startNativeRinging, stopNativeRinging, watchNativeCallActions } from '../nativeCalls.js';
 import Avatar from './Avatar.jsx';
 import CallRoom from './CallRoom.jsx';
 import Icon from './Icon.jsx';
@@ -298,10 +298,29 @@ export default function CallCenter() {
   // One looping audio buffer keeps ringing when Chrome throttles timers in a minimized tab.
   useEffect(() => {
     if (!call) return undefined;
-    const ringtone = startRingtone();
-    const vibration = startCallVibration();
     const expires = setTimeout(() => setCall(null), Math.max(0, Date.parse(call.expiresAt) - Date.now()));
-    return () => { ringtone?.stop(); vibration?.stop(); clearTimeout(expires); };
+    // The Android app rings like a phone: the phone's own ringtone at ringer volume, looping, and
+    // silent or vibrate-only when the phone is set that way. Web audio there was quiet, went
+    // through media volume and could be blocked until the screen had been tapped.
+    let ringtone = null;
+    let vibration = null;
+    let over = false;
+    const webRing = () => {
+      if (over) return;
+      ringtone = startRingtone();
+      vibration = startCallVibration();
+    };
+    if (nativeCallsAvailable()) {
+      // An older installed app has no native ringer yet: fall back to the web ring.
+      void startNativeRinging(call.id).then((ok) => { if (!ok) webRing(); });
+    } else webRing();
+    return () => {
+      over = true;
+      if (nativeCallsAvailable()) void stopNativeRinging(call.id);
+      ringtone?.stop();
+      vibration?.stop();
+      clearTimeout(expires);
+    };
   }, [call]);
 
   // The caller hears it ringing, until someone answers.

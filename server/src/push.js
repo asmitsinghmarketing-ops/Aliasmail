@@ -9,7 +9,7 @@ import { db, save } from './store.js';
 import { HttpError } from './errors.js';
 import { seal, unseal } from './secret-box.js';
 import { isVisibleTo } from './aliases.js';
-import { mailEvents, noteEvents } from './mail-events.js';
+import { callEvents, mailEvents, noteEvents } from './mail-events.js';
 import { sendFirebase } from './firebase-push.js';
 
 const PURPOSE = 'nextspace-push-key';
@@ -60,13 +60,16 @@ const cleanToken = (value) => {
 export function subscribeNative(person, input = {}) {
   const token = cleanToken(input.token);
   const p = state();
+  // The app registers again on every start and whenever Android rotates its token: keep the
+  // choices this person already made for this phone. Another account on the phone starts fresh.
+  const before = p.nativeSubscriptions.find((s) => s.token === token && s.person === person);
+  const choice = (kind) => (kind in input ? input[kind] !== false : before ? before[kind] !== false : true);
   p.nativeSubscriptions = p.nativeSubscriptions.filter((s) => s.token !== token);
   const entry = {
-    id: crypto.randomUUID(), person, token,
-    device: String(input.device || 'Nextspace Android app').slice(0, 80),
-    createdAt: new Date().toISOString(),
-    mail: input.mail !== false, notes: input.notes !== false,
-    tasks: input.tasks !== false, calls: input.calls !== false,
+    id: before?.id || crypto.randomUUID(), person, token,
+    device: String(input.device || before?.device || 'Nextspace Android app').slice(0, 80),
+    createdAt: before?.createdAt || new Date().toISOString(),
+    mail: choice('mail'), notes: choice('notes'), tasks: choice('tasks'), calls: choice('calls'),
   };
   p.nativeSubscriptions.push(entry);
   const mine = p.nativeSubscriptions.filter((s) => s.person === person);
@@ -75,6 +78,7 @@ export function subscribeNative(person, input = {}) {
   return view(entry);
 }
 
+export const nativeDevicesOf = (person) => state().nativeSubscriptions.filter((s) => s.person === person);
 export const nativeDeviceFor = (person, token) => state().nativeSubscriptions.find((s) => s.person === person && s.token === token);
 
 export function unsubscribeNative(person, token) {
@@ -216,11 +220,22 @@ export function notifyNewMail(records) {
   }
 }
 
+/**
+ * A ringing call stopped (answered elsewhere, declined, missed or the caller hung up): tell the
+ * Android app so a phone that rang while Nextspace was closed stops ringing. Browsers close their
+ * own call notification when the page sees the call end, so this goes to the app only.
+ */
+export async function notifyCallEnded(person, callId) {
+  const targets = state().nativeSubscriptions.filter((s) => s.person === person && s.calls !== false);
+  await Promise.all(targets.map((s) => sendNative(s.token, { kind: 'call-ended', callId, tag: `call-${callId}` }).catch(() => {})));
+}
+
 let started = false;
 /** Listen for new mail and instant notes (once, at startup). */
 export function startPush() {
   if (started) return;
   started = true;
+  callEvents.on('ended', (to, response) => { if (response?.id) void notifyCallEnded(to, response.id); });
   mailEvents.on('arrived', notifyNewMail);
   noteEvents.on('note', (to, note) => {
     const files = note.files?.length ? `${note.files.length === 1 ? 'A file' : `${note.files.length} files`}` : '';

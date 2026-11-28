@@ -4,7 +4,8 @@ import { Router } from 'express';
 import { requireAuth } from '../auth.js';
 import { HttpError } from '../errors.js';
 import { personOf } from '../team.js';
-import { deviceFor, devicesOf, nativeDeviceFor, notify, publicKey, subscribe, subscribeNative, unsubscribe, unsubscribeNative, updateDevice, updateNativeDevice } from '../push.js';
+import { firebaseEnabled } from '../firebase-push.js';
+import { deviceFor, devicesOf, nativeDeviceFor, nativeDevicesOf, notify, publicKey, subscribe, subscribeNative, unsubscribe, unsubscribeNative, updateDevice, updateNativeDevice } from '../push.js';
 
 const router = Router();
 router.use(requireAuth());
@@ -36,7 +37,8 @@ router.patch('/device', (req, res) => {
 router.post('/native/status', (req, res) => {
   const token = String(req.body?.token || '');
   const device = token ? nativeDeviceFor(personOf(req.user), token) : null;
-  res.json({ device: device ? { mail: device.mail, notes: device.notes, tasks: device.tasks, calls: device.calls } : null });
+  // serverReady: without the Firebase service account the server can't wake the Android app at all.
+  res.json({ device: device ? { mail: device.mail, notes: device.notes, tasks: device.tasks, calls: device.calls } : null, serverReady: firebaseEnabled() });
 });
 
 router.post('/native/subscribe', (req, res) => {
@@ -61,7 +63,12 @@ router.post('/test', async (req, res) => {
     url: '/',
     tag: 'test',
   });
-  if (!sent) throw new HttpError(400, 'No device got it. Turn notifications on first, or try again.');
+  if (!sent) {
+    const hasPhone = nativeDevicesOf(personOf(req.user)).length > 0;
+    throw new HttpError(400, hasPhone && !firebaseEnabled()
+      ? 'The server isn’t connected to Firebase, so it can’t reach the Android app. Ask your administrator to set FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY.'
+      : 'No device got it. Turn notifications on first, or try again.');
+  }
   res.json({ ok: true, sent });
 });
 

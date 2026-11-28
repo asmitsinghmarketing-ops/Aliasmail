@@ -2487,6 +2487,11 @@ button, input, select, textarea { font-family: inherit; }
 .notify-check { display: flex; align-items: center; gap: 10px; cursor: pointer; }
 .notify-check input { width: 18px; height: 18px; accent-color: var(--brand); }
 .notify-ok { color: #067647; }
+.notify-fix { display: grid; gap: 8px; padding: 14px; border: 1px solid #f5d8a8; border-radius: 14px; background: #fff8ec; }
+.notify-fix strong { display: flex; align-items: center; gap: 8px; color: #8a4b00; }
+.notify-fix p { margin: 0; }
+.notify-fix-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 8px; border-top: 1px solid #f5e2c2; }
+.notify-fix-row > span { display: grid; gap: 2px; font-size: 14px; }
 .notify-steps { padding: 14px 16px; border-radius: 12px; background: #f3f6fc; display: grid; gap: 8px; }
 .notify-steps ol { margin: 0; padding-left: 20px; display: grid; gap: 6px; }
 

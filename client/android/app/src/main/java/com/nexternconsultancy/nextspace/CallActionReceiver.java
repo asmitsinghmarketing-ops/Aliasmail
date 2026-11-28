@@ -10,7 +10,23 @@ public class CallActionReceiver extends BroadcastReceiver {
         String action = intent.getStringExtra("nextspace_call_action");
         String callId = intent.getStringExtra("nextspace_call_id");
         if (action == null || callId == null) return;
+        CallNotifications.cancel(context, callId);
+        CallRinger.stop(callId);
+        if (!"decline".equals(action)) {
+            NativeCallsPlugin.deliver(context, action, callId);
+            return;
+        }
+        // Decline from the notification while Nextspace is closed: tell the server now, so the
+        // caller stops ringing straight away instead of when this phone next opens the app.
+        // If the server can't be reached, the app sends it when it next opens.
         NativeCallsPlugin.deliver(context, action, callId);
-        ((android.app.NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE)).cancel(CallNotifications.id(callId));
+        PendingResult pending = goAsync();
+        new Thread(() -> {
+            try {
+                if (NativeCallsPlugin.respond(context, callId, "decline")) NativeCallsPlugin.forget(context, callId);
+            } finally {
+                pending.finish();
+            }
+        }, "Nextspace-decline").start();
     }
 }

@@ -6,6 +6,18 @@ const NativeCalls = registerPlugin('NativeCalls');
 export const nativeCallsAvailable = () => Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 
 export const nativeCallStatus = () => NativeCalls.getStatus();
+/** The phone's own ringtone (looping, following silent/vibrate) while the call panel is open. */
+// Resolves false where it can't (an older installed app without the native ringer).
+export const startNativeRinging = (callId) => (nativeCallsAvailable() ? NativeCalls.startRinging({ callId }).then(() => true, () => false) : Promise.resolve(false));
+export const stopNativeRinging = (callId) => (nativeCallsAvailable() ? NativeCalls.stopRinging({ callId: callId || '' }).catch(() => {}) : Promise.resolve());
+export const openNativeFullScreenSettings = () => NativeCalls.openFullScreenSettings();
+export const requestNativeBatteryExemption = () => NativeCalls.requestBatteryExemption();
+/** Android gave the app a new notification token (it does from time to time). */
+export async function watchNativeToken(listener) {
+  if (!nativeCallsAvailable()) return () => {};
+  const handle = await NativeCalls.addListener('token', (event) => event?.token && listener(event.token));
+  return () => handle.remove();
+}
 export const requestNativeCallPermission = () => NativeCalls.requestPermission();
 export const dismissNativeCall = (callId) => (nativeCallsAvailable() ? NativeCalls.dismiss({ callId }).catch(() => {}) : Promise.resolve());
 export const showNativeOngoingCall = ({ callId, title, video, startedAt }) => (

@@ -4,6 +4,8 @@ import Login from './components/Login.jsx';
 import { hideBoot, lazyPage, ShellSkeleton, whenIdle } from './components/Loading.jsx';
 import { isInstallPage } from './install.js';
 import { notesIdOf } from './meetingNotes.js';
+import { syncNativePush } from './notifications.js';
+import { watchNativeToken } from './nativeCalls.js';
 import { DialogHost } from './components/Dialog.jsx';
 import UpdateNotice from './components/UpdateNotice.jsx';
 import DeviceInstallPrompt from './components/DeviceInstallPrompt.jsx';
@@ -157,6 +159,17 @@ function Screen() {
 
   // Once clocked in, presence continues across Mail, Tasks, Automations and other workspaces.
   useEffect(() => (signedIn ? startAttendanceHeartbeat() : undefined), [signedIn]);
+
+  // Android app: keep the server holding this phone's current notification token, for whoever is
+  // signed in, so mail, notes and calls reach it while the app is closed.
+  useEffect(() => {
+    if (!signedIn) return undefined;
+    void syncNativePush();
+    let stop = () => {};
+    let gone = false;
+    watchNativeToken((token) => syncNativePush(token)).then((fn) => { if (gone) fn(); else stop = fn; });
+    return () => { gone = true; stop(); };
+  }, [signedIn, user?.email]);
 
   const logout = async () => {
     switchMailbox(null);
