@@ -21,6 +21,9 @@ let send = (...args) => webpush.sendNotification(...args);
 export const useSender = (fn) => { send = fn; };
 let sendNative = sendFirebase;
 export const useNativeSender = (fn) => { sendNative = fn; };
+// Why the last Android delivery failed (shown by "Send a test", so it can be fixed without logs).
+let lastNativeError = null;
+export const lastNativeFailure = () => lastNativeError;
 
 const state = () => {
   const p = (db().push ||= {});
@@ -187,7 +190,8 @@ export async function notify(person, kind, payload) {
         state().nativeSubscriptions = state().nativeSubscriptions.filter((x) => x !== s);
         save();
       } else {
-        console.warn(`[push] native Android delivery failed: ${String(err.message).slice(0, 160)}`);
+        lastNativeError = { message: String(err.message).slice(0, 200), at: new Date().toISOString() };
+        console.warn(`[push] native Android delivery failed: ${lastNativeError.message}`);
       }
     }
   }));

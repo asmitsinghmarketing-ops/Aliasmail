@@ -8,6 +8,33 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 dotenv.config({ path: path.join(root, '.env') });
 
 const env = (key, fallback = '') => process.env[key]?.trim() || fallback;
+/**
+ * Firebase service-account settings, forgiving about how they were pasted into a hosting panel:
+ * surrounding quotes, "\n" written out instead of line breaks, Windows line endings, or the whole
+ * downloaded JSON file in FIREBASE_SERVICE_ACCOUNT.
+ */
+function firebaseSettings() {
+  const unquote = (value) => String(value || '').trim().replace(/^(['"])([\s\S]*)\1$/, '$2').trim();
+  let json = null;
+  const whole = unquote(env('FIREBASE_SERVICE_ACCOUNT'));
+  if (whole) {
+    try { json = JSON.parse(whole); } catch { console.warn('[config] FIREBASE_SERVICE_ACCOUNT is not valid JSON; using FIREBASE_PROJECT_ID / FIREBASE_CLIENT_EMAIL / FIREBASE_PRIVATE_KEY'); }
+  }
+  const privateKey = unquote(json?.private_key || env('FIREBASE_PRIVATE_KEY'))
+    .replace(/\\r/g, '')
+    .replace(/\\n/g, '\n')
+    .replace(/\r\n/g, '\n');
+  const settings = {
+    projectId: unquote(json?.project_id || env('FIREBASE_PROJECT_ID')),
+    clientEmail: unquote(json?.client_email || env('FIREBASE_CLIENT_EMAIL')),
+    privateKey,
+  };
+  if (settings.privateKey && !/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+-----END [A-Z ]*PRIVATE KEY-----/.test(settings.privateKey)) {
+    console.warn('[config] FIREBASE_PRIVATE_KEY looks cut off or mangled: it should run from -----BEGIN PRIVATE KEY----- to -----END PRIVATE KEY-----');
+  }
+  return settings;
+}
+
 const bool = (key, fallback) => {
   const value = env(key);
   return value ? value.toLowerCase() === 'true' : fallback;
@@ -192,11 +219,8 @@ const config = {
   },
   // Firebase Cloud Messaging wakes the installed Android app for incoming calls. These are the
   // three fields from a Firebase service-account JSON file; keep the private key in server env.
-  firebase: {
-    projectId: env('FIREBASE_PROJECT_ID'),
-    clientEmail: env('FIREBASE_CLIENT_EMAIL'),
-    privateKey: env('FIREBASE_PRIVATE_KEY').replace(/\\n/g, '\n'),
-  },
+  // Either the three fields, or the whole JSON file pasted into FIREBASE_SERVICE_ACCOUNT.
+  firebase: firebaseSettings(),
   appUrl: env('APP_URL').replace(/\/$/, ''),
   // Approximate sign-in locations via ipapi.co (sends the visitor's IP there). IP_LOCATION=off disables it.
   ipLocation: env('IP_LOCATION', 'on').toLowerCase() !== 'off',
