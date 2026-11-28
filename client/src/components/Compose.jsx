@@ -449,13 +449,17 @@ export default function Compose({ from, draft, onClose, onSend, driveOn = false,
           <button type="button" className="icon-btn" aria-label="Back (saves the draft)" title="Back" onClick={close}>
             <Icon name="back" />
           </button>
-          <span className="cm-title">Compose</span>
+          <span className="cm-title">
+            <strong>{draft.inReplyTo ? 'Reply' : 'New message'}</strong>
+            {saveState && <small key={saveState} className={saveState.startsWith('Couldn') ? 'bad' : ''}>{saveState}</small>}
+          </span>
           <label className="icon-btn" aria-label="Attach files" title="Attach files">
             <Icon name="attach" />
             <input type="file" multiple hidden onChange={(e) => addFiles(e.target.files)} />
           </label>
-          <button className="icon-btn cm-send" aria-label="Send" title="Send">
-            <Icon name="send" />
+          <button className="cm-send-btn" aria-label="Send" title="Send">
+            <Icon name="send" size={18} />
+            <span>Send</span>
           </button>
           <Popover icon="moreVert" title="More options" align="right">
             {(closeMenu) => (
@@ -495,7 +499,6 @@ export default function Compose({ from, draft, onClose, onSend, driveOn = false,
           {error && <div className="alert m">{error}</div>}
           {editor({ className: 'cm-body', toolbarClassName: 'cm-format' })}
           {attachments}
-          {saveState && <div className="cm-save muted small">{saveState}</div>}
         </div>
       </form>
     );

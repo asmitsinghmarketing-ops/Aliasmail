@@ -16,6 +16,7 @@ import InstantNotes from './InstantNotes.jsx';
 import NotifyPrompt from './NotifyPrompt.jsx';
 import { subscribe } from '../live.js';
 import { useRowSwipe } from '../rowSwipe.js';
+import { COMPOSE_EVENT } from '../openLink.js';
 import { meetingText } from '../meet.js';
 import { meetingLink } from '../calls.js';
 import Pager from './Pager.jsx';
@@ -825,7 +826,9 @@ export default function Mailbox({ user, account = user, mailboxes = [], shared =
       const width = sidebar?.getBoundingClientRect().width || Math.min(320, window.innerWidth * 0.86);
       // Closed, only the screen's edge opens it. Open, a swipe can start anywhere: on the menu or the
       // dimmed page beside it, as swiping is how it closes.
-      if (collapsed && touch.clientX > 24) return;
+      // Android's own Back gesture takes the outermost strip of the edge, so the edge zone is a
+      // little wider, and a swipe right on the top or bottom bar opens it from anywhere.
+      if (collapsed && touch.clientX > 32 && !event.target?.closest?.('.topbar, .bottom-nav')) return;
 
       drawerSwipe.current = {
         startX: touch.clientX,
@@ -1223,6 +1226,17 @@ export default function Mailbox({ user, account = user, mailboxes = [], shared =
   });
 
   const compose = () => setDraft(signatureBlock() ? { html: signatureBlock() } : { text: '' });
+
+  // A mailto: link (in an email, a note...): a new message to that address, ready to write.
+  useEffect(() => {
+    const onCompose = (event) => {
+      const d = event.detail || {};
+      const html = (d.body ? htmlFromText(d.body) : '') + signatureBlock();
+      setDraft({ to: d.to || '', cc: d.cc || '', bcc: d.bcc || '', subject: d.subject || '', ...(html ? { html } : { text: '' }) });
+    };
+    window.addEventListener(COMPOSE_EVENT, onCompose);
+    return () => window.removeEventListener(COMPOSE_EVENT, onCompose);
+  }); // re-bound each render so it uses the current signature
 
   // The Assistant's cards: emails go through the normal send (Undo, Outbox, signature); a reply
   // carries the original's headers so it stays in the same conversation.
@@ -1888,7 +1902,9 @@ export default function Mailbox({ user, account = user, mailboxes = [], shared =
               <span className={`drawer-account-chip ${shared ? 'shared' : ''}`}>{shared ? 'Shared' : user.role === 'admin' ? 'Admin' : 'You'}</span>
               <Icon name="expandMore" size={20} className="drawer-account-caret" />
             </button>
-            {accountsOpen && (
+            {/* Always there, so it can grow open and shrink closed smoothly; hidden from taps and
+                screen readers while closed. */}
+            <div className="drawer-accounts-wrap" aria-hidden={!accountsOpen} inert={accountsOpen ? undefined : ''}>
               <div className="drawer-accounts" role="menu">
                 {mailboxes.length > 0 && (
                   <>
@@ -1922,7 +1938,7 @@ export default function Mailbox({ user, account = user, mailboxes = [], shared =
                 <div className="drawer-accounts-title">Accounts on this device</div>
                 <AccountRows accounts={drawerAccounts} />
               </div>
-            )}
+            </div>
           </div>
           <div className="pane-head">
             <span className="muted small">{(me.split('@')[1] || '').replace(/\.[a-z.]+$/i, '').replace(/^./, (c) => c.toUpperCase())}</span>

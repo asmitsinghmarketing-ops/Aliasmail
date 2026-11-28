@@ -1313,13 +1313,38 @@ a.btn { color: inherit; text-decoration: none; }
 .format-bar .icon-btn { width: 32px; height: 32px; border-radius: 6px; }
 .format-bar .icon-btn.on { background: color-mix(in srgb, var(--alias) 16%, white); color: color-mix(in srgb, var(--alias) 80%, black); }
 
-/* Phone: the bar sits at the bottom of the screen, just above the keyboard. */
-.compose-mobile .cm-body { flex: 1 0 auto; min-height: 220px; padding: 16px; font-size: 16px; line-height: 1.55; }
-.compose-mobile .cm-format {
-  position: sticky; bottom: 0; z-index: 1; justify-content: space-around; padding: 4px 8px;
-  padding-bottom: max(4px, var(--safe-bottom)); background: #f6f8fc; border-top: 1px solid #e8eaed;
+/* Phone compose. The page (fields, body, attachments) scrolls as one; the formatting bar never
+   shrinks and stays pinned at the bottom, just above the keyboard, however long the message. */
+.compose-mobile { background: #fff; }
+.compose-mobile .cm-bar { gap: 4px; min-height: 58px; padding-right: 8px; border-bottom-color: #eef1f5; }
+.compose-mobile .cm-title { display: grid; gap: 1px; margin-left: 4px; font-size: inherit; line-height: 1.2; }
+.compose-mobile .cm-title strong { overflow: hidden; font-size: 18px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.compose-mobile .cm-title small { color: #7a8494; font-size: 12px; animation: fade-swap .3s ease both; }
+.compose-mobile .cm-title small.bad { color: #c92a2a; }
+.cm-send-btn {
+  flex: none; display: inline-flex; align-items: center; gap: 6px; height: 38px; margin-left: 2px; padding: 0 16px 0 13px;
+  border: 0; border-radius: 19px; background: var(--brand); color: #fff; font: inherit; font-size: 15px; font-weight: 650;
+  box-shadow: 0 6px 14px -8px rgb(11 92 213 / 70%); transition: background-color .15s ease, transform .1s ease;
 }
-.compose-mobile .cm-format .icon-btn { width: 40px; height: 40px; }
+.cm-send-btn:active { background: var(--brand-dark); transform: scale(.97); }
+.compose-mobile .cm-row { min-height: 50px; padding: 0 8px 0 16px; border-bottom-color: #eef1f5; }
+.compose-mobile .cm-label, .compose-mobile .cm-row .recipient-label { width: 52px; color: #7a8494; font-size: 15px; }
+.compose-mobile .cm-from { color: #1f2937; font-size: 15px; }
+.compose-mobile .cm-row:focus-within { border-bottom-color: var(--brand); box-shadow: 0 1px 0 var(--brand); }
+.compose-mobile .cm-body {
+  flex: 1 0 auto; min-height: 240px; padding: 16px 16px 28px; overflow: visible;
+  font-size: 16px; line-height: 1.6; color: #1f2937;
+}
+.compose-mobile .compose-files { order: 1; display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 16px 14px; }
+.compose-mobile .cm-format {
+  order: 2; flex: none; position: sticky; bottom: 0; z-index: 2; display: flex; justify-content: space-between; gap: 2px;
+  min-height: 52px; margin-top: auto; padding: 6px 10px; padding-bottom: max(6px, var(--safe-bottom));
+  background: rgb(255 255 255 / 96%); backdrop-filter: blur(10px); border-top: 1px solid #e6eaf0;
+  box-shadow: 0 -8px 18px -14px rgb(15 23 42 / 30%); overflow-x: auto;
+}
+.compose-mobile .cm-format .icon-btn { flex: none; width: 42px; height: 40px; border-radius: 11px; color: #4b5563; transition: background-color .15s ease, color .15s ease; }
+.compose-mobile .cm-format .icon-btn.on { background: #e7f0fe; color: var(--brand-dark); }
+.compose-mobile .cm-scroll { padding-bottom: 0; }
 
 /* ---------- opened message (all sizes) ---------- */
 .sender { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; column-gap: 16px; align-items: start; }
@@ -1372,12 +1397,33 @@ a.btn { color: inherit; text-decoration: none; }
 
 /* "A new version is ready" after a deployment */
 .update-notice {
-  position: fixed; z-index: 70; left: 50%; bottom: 24px; transform: translateX(-50%);
-  display: flex; align-items: center; gap: 16px; max-width: calc(100vw - 24px); padding: 10px 10px 10px 20px;
+  /* Centred with "translate" so the entrance animation (on "transform") doesn't slide it sideways. */
+  position: fixed; z-index: 70; left: 50%; bottom: 24px; translate: -50% 0;
+  display: flex; align-items: center; gap: 16px; max-width: calc(100vw - 24px); padding: 10px 10px 10px 20px; overflow: hidden;
   border-radius: 14px; background: #2b2825; color: #fff; box-shadow: 0 6px 24px rgb(0 0 0 / 25%);
-  animation: toast-in 0.26s var(--ease-out);
+  animation: toast-in 0.32s cubic-bezier(.22, .9, .3, 1);
+  transition: padding .25s ease;
 }
-.update-notice .btn { padding: 7px 16px; }
+.update-notice .btn { padding: 7px 16px; transition: background-color .2s ease, opacity .2s ease; }
+.update-notice-text { animation: fade-swap .3s ease both; }
+@keyframes fade-swap { from { opacity: 0; transform: translateY(4px); } }
+.update-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgb(255 255 255 / 12%); }
+.update-progress i { display: block; height: 100%; background: #6ea8ff; border-radius: 0 3px 3px 0; transition: width .45s cubic-bezier(.22, .9, .3, 1); }
+.update-progress.busy i { width: 35% !important; animation: progress-slide 1.2s ease-in-out infinite; }
+@keyframes progress-slide { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+
+/* Check for updates: the icon turns while checking, and the answer fades in. */
+.app-updates-actions .btn svg { transition: transform .2s ease; }
+.app-updates-actions .btn.checking svg { animation: spin .9s linear infinite; }
+.app-updates-result { animation: fade-swap .3s ease both; }
+
+/* Expanding sections (<details>) open and close smoothly where the browser supports it. */
+:root { interpolate-size: allow-keywords; }
+details::details-content { block-size: 0; overflow: clip; transition: block-size .3s cubic-bezier(.22, .9, .3, 1), content-visibility .3s allow-discrete; }
+details[open]::details-content { block-size: auto; }
+@media (prefers-reduced-motion: reduce) {
+  details::details-content { transition: none; }
+}
 
 .device-install-prompt {
   position: fixed; z-index: 69; top: calc(16px + var(--safe-top)); right: 16px;
@@ -1393,7 +1439,7 @@ a.btn { color: inherit; text-decoration: none; }
 .device-install-prompt .btn { padding: 8px 14px; }
 .device-install-prompt-close { width: 34px; height: 34px; }
 @media (max-width: 800px) {
-  .update-notice { left: 12px; right: 12px; transform: none; justify-content: space-between; bottom: calc(80px + var(--safe-bottom)); }
+  .update-notice { left: 12px; right: 12px; translate: none; justify-content: space-between; bottom: calc(80px + var(--safe-bottom)); }
   .device-install-prompt { left: 12px; right: 12px; width: auto; grid-template-columns: auto 1fr auto; }
   .device-install-prompt .btn { grid-column: 2 / 4; justify-self: stretch; }
   .device-install-prompt-close { grid-column: 3; grid-row: 1; }
@@ -3428,9 +3474,16 @@ tr:hover .copy-btn, .copy-btn:focus-visible { opacity: 1; }
     width: min(86vw, 340px); gap: 0; padding: max(12px, var(--safe-top)) 12px 0;
     background: #fff; border-radius: 0 24px 24px 0;
     box-shadow: 0 0 0 1px rgb(15 23 42 / 4%), 18px 0 48px rgb(15 23 42 / 22%);
-    transition: transform .26s var(--ease);
+    /* Released mid-swipe, it glides on from where the finger let go: quick at first, settling softly. */
+    transition: transform .34s cubic-bezier(.22, .9, .3, 1);
+    will-change: transform;
   }
   .app:not(.admin-app) .sidebar.collapsed { box-shadow: none; }
+  /* While the finger drags it, the menu follows it exactly (no transition lagging behind). */
+  .app:not(.admin-app) .sidebar.dragging, .app:not(.admin-app) .sidebar.collapsed.dragging { transition: none; }
+  .app:not(.admin-app) .sidebar-backdrop { transition: opacity .34s cubic-bezier(.22, .9, .3, 1), visibility 0s linear .34s; }
+  .app:not(.admin-app) .sidebar-backdrop.open { transition: opacity .34s cubic-bezier(.22, .9, .3, 1), visibility 0s; }
+  .app:not(.admin-app) .sidebar-backdrop.dragging { transition: none; }
   .app:not(.admin-app) .sidebar-backdrop { background: rgb(15 23 42 / 45%); backdrop-filter: blur(2px); }
 
   /* Header */
@@ -3465,8 +3518,24 @@ tr:hover .copy-btn, .copy-btn:focus-visible { opacity: 1; }
   .drawer-account-chip.shared { background: #ffd43b; color: #5c3d00; }
   .drawer-account-caret { flex: none; opacity: .85; transition: transform .2s var(--ease); }
   .drawer-account-wrap.open .drawer-account-caret { transform: rotate(180deg); }
-  .drawer-accounts { display: grid; padding: 6px 4px 8px; animation: drawer-accounts-in .2s var(--ease) both; }
-  @keyframes drawer-accounts-in { from { opacity: 0; transform: translateY(-4px); } }
+  /* Grows open and shrinks closed (0fr <-> 1fr rows animate to the content's real height). */
+  .drawer-accounts-wrap { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .34s cubic-bezier(.22, .9, .3, 1); }
+  .drawer-account-wrap.open .drawer-accounts-wrap { grid-template-rows: 1fr; }
+  .drawer-accounts { display: grid; min-height: 0; overflow: hidden; padding: 0 4px; opacity: 0; transform: translateY(-6px); transition: opacity .2s ease, transform .3s cubic-bezier(.22, .9, .3, 1); }
+  .drawer-account-wrap.open .drawer-accounts { opacity: 1; transform: none; transition-delay: .05s; }
+  .drawer-accounts > :first-child { margin-top: 6px; }
+  .drawer-accounts > :last-child { margin-bottom: 8px; }
+  .app:not(.admin-app) .drawer-account { transition: border-radius .25s ease; }
+
+  /* Inbox categories slide open and closed instead of popping in and out. */
+  .app:not(.admin-app) .sidebar .nav-sub {
+    max-height: 44px; overflow: hidden;
+    transition: max-height .3s cubic-bezier(.22, .9, .3, 1), min-height .3s cubic-bezier(.22, .9, .3, 1), padding .3s ease, opacity .22s ease, visibility 0s;
+  }
+  .app:not(.admin-app) .sidebar .nav-sub.mobile-inbox-collapsed {
+    display: flex !important; max-height: 0; min-height: 0; padding-top: 0; padding-bottom: 0; opacity: 0; visibility: hidden; pointer-events: none;
+    transition: max-height .28s cubic-bezier(.22, .9, .3, 1), min-height .28s cubic-bezier(.22, .9, .3, 1), padding .28s ease, opacity .15s ease, visibility 0s linear .28s;
+  }
   .drawer-accounts-title { padding: 8px 12px 4px; color: #8590a0; font-size: 11px; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; }
   .drawer-accounts .acct-item { min-height: 50px; border: 0; border-radius: 12px; background: none; }
   .drawer-accounts .acct-item:active { background: #eef2f8; }

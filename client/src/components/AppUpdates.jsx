@@ -63,10 +63,10 @@ export default function AppUpdates() {
         </div>
       </div>
       <div className="app-updates-actions">
-        <button type="button" className="btn btn-outline" disabled={state.checking} onClick={check}>
+        <button type="button" className={`btn btn-outline ${state.checking ? 'checking' : ''}`} disabled={state.checking} onClick={check}>
           <Icon name="refresh" size={18} /> {state.checking ? 'Checking…' : 'Check for updates'}
         </button>
-        {state.result && <span className={`small app-updates-result ${state.result}`} role="status">{RESULTS[state.result] || RESULTS.current}</span>}
+        {state.result && <span key={state.result} className={`small app-updates-result ${state.result}`} role="status">{RESULTS[state.result] || RESULTS.current}</span>}
       </div>
     </section>
   );

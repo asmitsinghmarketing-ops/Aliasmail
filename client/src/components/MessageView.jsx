@@ -3,6 +3,7 @@ import { api, download, getMessage, preview, previewType } from '../api.js';
 import { displayName, formatDate, formatSize, personLabel, timeAgo } from '../format.js';
 import Avatar from './Avatar.jsx';
 import { LINK, hrefFor, linkifyNode } from '../linkify.js';
+import { handleLinkClick } from '../openLink.js';
 import Icon from './Icon.jsx';
 import { TextSkeleton } from './Loading.jsx';
 
@@ -86,6 +87,8 @@ function HtmlBody({ html }) {
     el._observers?.forEach((o) => o.disconnect());
     // Addresses the sender left as plain text become clickable, like in Gmail.
     try {
+      // Links open in the phone's browser (Android app), a new tab (web), or compose (mailto:).
+      el.contentDocument.addEventListener('click', handleLinkClick);
       linkifyNode(el.contentDocument.body);
       quoted.current = quotedParts(el.contentDocument);
       for (const part of quoted.current) part.style.display = 'none';

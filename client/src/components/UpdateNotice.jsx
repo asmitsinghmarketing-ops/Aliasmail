@@ -206,7 +206,13 @@ export default function UpdateNotice() {
 
   return (
     <div className="update-notice" role="status" aria-live="polite">
-      <span>{message}</span>
+      {/* Each new message fades in rather than snapping in place. */}
+      <span key={message.replace(/\d+%$/, '')} className="update-notice-text">{message}</span>
+      {update.type === 'android' && (downloading || update.status === 'verifying') && (
+        <span className={`update-progress ${update.status === 'verifying' || !update.progress ? 'busy' : ''}`} aria-hidden="true">
+          <i style={{ width: `${Math.max(3, Math.round(update.progress || 0))}%` }} />
+        </span>
+      )}
       {update.type === 'desktop' ? (
         <a className="btn btn-primary" href={update.url} download="Nextspace-Desktop-Setup.exe">Download update</a>
       ) : update.type !== 'android' ? (
