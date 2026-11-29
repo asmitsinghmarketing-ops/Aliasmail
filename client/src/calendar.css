@@ -90,8 +90,9 @@
 .mc-export { width: 38px; min-height: 38px; }
 .mc-main > .alert { display: flex; align-items: center; }
 .mc-main > .alert .link { margin-left: auto; }
-.mc-surface { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.mc-surface > div { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* Grow to fill, but never shrink below the content, so the right column (.mc-main) scrolls. */
+.mc-surface { flex: 1 0 auto; display: flex; flex-direction: column; }
+.mc-surface > div { flex: 1 0 auto; display: flex; flex-direction: column; }
 .mc-phone-only, .mc-strip { display: none !important; }
 
 /* Event chips and blocks */
