@@ -7,6 +7,15 @@
 
 .mc-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 292px minmax(0, 1fr); }
 
+/* Left rail and right column: slim rounded scrollbars that only darken on hover. */
+.mc-rail, .mc-main { scrollbar-gutter: stable; scrollbar-width: thin; scrollbar-color: transparent transparent; transition: scrollbar-color .2s ease; }
+.mc-rail:hover, .mc-main:hover { scrollbar-color: #c9d0db transparent; }
+.mc-rail::-webkit-scrollbar, .mc-main::-webkit-scrollbar { width: 10px; }
+.mc-rail::-webkit-scrollbar-track, .mc-main::-webkit-scrollbar-track { background: transparent; }
+.mc-rail::-webkit-scrollbar-thumb, .mc-main::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 99px; background: transparent; background-clip: padding-box; }
+.mc-rail:hover::-webkit-scrollbar-thumb, .mc-main:hover::-webkit-scrollbar-thumb { background-color: #c9d0db; }
+.mc-rail::-webkit-scrollbar-thumb:hover, .mc-main::-webkit-scrollbar-thumb:hover { background-color: #9aa4b4; }
+
 /* Rail */
 .mc-rail { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 20px; padding: 20px 18px 24px; border-right: 1px solid var(--mc-line); background: #fff; }
 .mc-rail > * { flex: none; }
