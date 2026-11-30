@@ -28,6 +28,12 @@
     "directories": {
       "output": "dist"
     },
+    "protocols": [
+      {
+        "name": "Nextspace link",
+        "schemes": ["nextspace"]
+      }
+    ],
     "win": {
       "target": "nsis",
       "icon": "assets/nextspace.png"

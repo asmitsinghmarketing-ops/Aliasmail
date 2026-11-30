@@ -27,6 +27,19 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!-- Nextspace links (meeting invites, tasks, calls) open in the app when it is installed.
+                 Android checks /.well-known/assetlinks.json on the site to trust this. Meeting
+                 notes stay in the browser: they are kept on the device that wrote them. -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="mail.nexternconsultancy.com" />
+                <data android:path="/" />
+                <data android:pathPrefix="/join/" />
+            </intent-filter>
+
         </activity>
 
         <provider

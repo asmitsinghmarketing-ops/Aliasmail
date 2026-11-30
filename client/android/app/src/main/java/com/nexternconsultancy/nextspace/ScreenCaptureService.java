@@ -62,7 +62,12 @@ public class ScreenCaptureService extends Service {
 
     public static void requestStop(Context context) {
         Intent stop = new Intent(context, ScreenCaptureService.class).setAction(ACTION_STOP);
-        context.startService(stop);
+        try {
+            context.startService(stop);
+        } catch (RuntimeException backgrounded) {
+            // Android refuses startService from the background; stopping the service still ends it.
+            context.stopService(new Intent(context, ScreenCaptureService.class));
+        }
     }
 
     @Override
@@ -85,16 +90,21 @@ public class ScreenCaptureService extends Service {
             return START_NOT_STICKY;
         }
 
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(),
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION : 0
-        );
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(),
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION : 0
+            );
+        } catch (RuntimeException refused) {
+            stopCapture(true);
+            return START_NOT_STICKY;
+        }
         try {
             startProjection(resultCode, resultData);
             active = true;
-        } catch (RuntimeException error) {
+        } catch (RuntimeException | LinkageError error) {
             stopCapture(true);
         }
         return START_NOT_STICKY;
@@ -121,9 +131,19 @@ public class ScreenCaptureService extends Service {
             }
         }, captureHandler);
 
-        Rect bounds = ((WindowManager) getSystemService(WINDOW_SERVICE)).getMaximumWindowMetrics().getBounds();
-        int sourceWidth = Math.max(2, bounds.width());
-        int sourceHeight = Math.max(2, bounds.height());
+        // getMaximumWindowMetrics is Android 11+; older phones crashed here when sharing.
+        int sourceWidth;
+        int sourceHeight;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Rect bounds = ((WindowManager) getSystemService(WINDOW_SERVICE)).getMaximumWindowMetrics().getBounds();
+            sourceWidth = Math.max(2, bounds.width());
+            sourceHeight = Math.max(2, bounds.height());
+        } else {
+            android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
+            ((WindowManager) getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(metrics);
+            sourceWidth = Math.max(2, metrics.widthPixels);
+            sourceHeight = Math.max(2, metrics.heightPixels);
+        }
         float scale = Math.min(1f, 960f / Math.max(sourceWidth, sourceHeight));
         int width = Math.max(2, Math.round(sourceWidth * scale));
         int height = Math.max(2, Math.round(sourceHeight * scale));

@@ -187,10 +187,20 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
     const receiving = await ensureSubscriber();
     const fresh = wanted.filter(({ key }) => !receiving.subscriptions.has(key));
     if (!fresh.length) return;
-    const result = await post(`/sfu/${encodeURIComponent(receiving.sessionId)}/tracks`, {
-      peerId,
-      tracks: fresh.map(({ sessionId, name }) => ({ location: 'remote', sessionId, trackName: name })),
-    });
+    let result;
+    try {
+      result = await post(`/sfu/${encodeURIComponent(receiving.sessionId)}/tracks`, {
+        peerId,
+        tracks: fresh.map(({ sessionId, name }) => ({ location: 'remote', sessionId, trackName: name })),
+      });
+    } catch (err) {
+      // 403: someone republished (joined on another device, reconnected) after this room update
+      // was sent. That is not a media failure here: the next room update names their new
+      // session. Treating it as one used to tear down this device's working media too, which
+      // made everyone else republish, until the whole meeting dropped to the peer-to-peer backup.
+      if (err?.status === 403) return;
+      throw err;
+    }
     const results = requireTracks(result, fresh.length, 'subscribe to');
     fresh.forEach((item, index) => {
       const mid = results[index]?.mid;
@@ -210,16 +220,17 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
 
   return {
     start(local) {
-      publishWork = publishWork.then(() => publishInitial(local)).catch(fail);
+      // `.catch(() => {})` first: one failed step must not make every later step fail at once.
+      publishWork = publishWork.catch(() => {}).then(() => publishInitial(local)).catch(fail);
       return publishWork;
     },
     replace(name, mediaTrack) {
       if (!trackName(name)) return Promise.resolve();
-      publishWork = publishWork.then(() => addPublication(name, mediaTrack)).catch(fail);
+      publishWork = publishWork.catch(() => {}).then(() => addPublication(name, mediaTrack)).catch(fail);
       return publishWork;
     },
     sync(call) {
-      subscribeWork = subscribeWork.then(() => subscribe(call)).catch(fail);
+      subscribeWork = subscribeWork.catch(() => {}).then(() => subscribe(call)).catch(fail);
       return subscribeWork;
     },
     peerConnections() {

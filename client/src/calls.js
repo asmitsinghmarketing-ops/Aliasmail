@@ -18,7 +18,11 @@ const RECONNECT_AFTER_MS = 5_000;
 // repair attempt instead of immediately moving the whole room to the peer-to-peer backup.
 const SFU_STABLE_MS = 15_000;
 // Waits before each repair of a failed SFU endpoint, before the room falls back to peer-to-peer.
-const SFU_REPAIR_WAITS_MS = [1_200, 4_000];
+// The fallback moves everyone, so one phone on a slow or switching network gets about a minute.
+const SFU_REPAIR_WAITS_MS = [1_200, 4_000, 8_000, 15_000, 30_000];
+// Without a TURN relay the peer-to-peer backup can't connect two devices on the same Wi-Fi (or
+// behind most office and mobile networks), so the room stays on the SFU and keeps retrying.
+const SFU_RETRY_WITHOUT_RELAY_MS = 30_000;
 // Still not connected after this long: it's not going to work by itself, so say why.
 const STUCK_AFTER_MS = 20_000;
 const ENDED_NOTICE_MS = 3_000;
@@ -120,8 +124,11 @@ function reportSfuError(err) {
   // SFU: the fallback switches the whole room to peer-to-peer, where each phone uploads one copy of
   // its video per person, which is what makes larger meetings lag. Repair this endpoint a few times
   // with backoff first; only a persistent failure changes the room topology.
-  if (sfuRetryCount < SFU_REPAIR_WAITS_MS.length && navigator.onLine !== false) {
-    const wait = SFU_REPAIR_WAITS_MS[sfuRetryCount];
+  const relayAvailable = iceServers.some(({ urls }) => (Array.isArray(urls) ? urls : [urls])
+    .some((url) => /^turns?:/i.test(String(url || ''))));
+  const repairing = sfuRetryCount < SFU_REPAIR_WAITS_MS.length;
+  if ((repairing || !relayAvailable) && navigator.onLine !== false) {
+    const wait = repairing ? SFU_REPAIR_WAITS_MS[sfuRetryCount] : SFU_RETRY_WITHOUT_RELAY_MS;
     sfuRetryCount += 1;
     set({ notice: 'Reconnecting media…' });
     sfu?.close();

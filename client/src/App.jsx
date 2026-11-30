@@ -9,6 +9,8 @@ import { watchNativeToken } from './nativeCalls.js';
 import { DialogHost } from './components/Dialog.jsx';
 import UpdateNotice from './components/UpdateNotice.jsx';
 import DeviceInstallPrompt from './components/DeviceInstallPrompt.jsx';
+import OpenInAppPrompt from './components/OpenInAppPrompt.jsx';
+import { watchIncomingLinks } from './openInApp.js';
 import AriaTooltip from './components/AriaTooltip.jsx';
 import { startAttendanceHeartbeat } from './attendance.js';
 
@@ -35,6 +37,7 @@ const OWNER_COLOR = '#e8590c';
 export default function App() {
   const [joinCode, setJoinCode] = useState(joinCodeOf);
   const [notesId] = useState(notesIdOf);
+  useEffect(watchIncomingLinks, []);
   useEffect(() => {
     if (!joinCode) return undefined;
     const onBack = (event) => {
@@ -58,6 +61,7 @@ export default function App() {
         </Suspense>
         <DialogHost />
         <UpdateNotice />
+        <OpenInAppPrompt />
       </>
     );
   }

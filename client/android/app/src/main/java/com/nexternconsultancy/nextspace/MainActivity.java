@@ -1,5 +1,6 @@
 package com.nexternconsultancy.nextspace;
 
+import android.Manifest;
 import android.app.PictureInPictureParams;
 import android.content.res.Configuration;
 import android.content.Intent;
@@ -51,7 +52,14 @@ public class MainActivity extends BridgeActivity {
             .putExtra(CallMediaService.EXTRA_CALL_ID, callId)
             .putExtra(CallMediaService.EXTRA_TITLE, activeCallTitle)
             .putExtra(CallMediaService.EXTRA_VIDEO, video);
-        ContextCompat.startForegroundService(this, mediaService);
+        // Android 14+ throws (and closes the app) when a microphone service starts without the
+        // microphone permission or from the background. The call still works without it; it
+        // just isn't kept alive in the background.
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            try {
+                ContextCompat.startForegroundService(this, mediaService);
+            } catch (RuntimeException ignored) { }
+        }
         if (pictureInPictureSupported()) setPictureInPictureParams(pictureInPictureParams(true));
     }
 
@@ -74,6 +82,9 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(NativeCallsPlugin.class);
         super.onCreate(savedInstanceState);
         NativeCallsPlugin.acceptIntent(this, getIntent());
+        // Opened from a Nextspace link: show that page instead of the start page.
+        String link = nextspaceLink(getIntent());
+        if (link != null) bridge.getWebView().post(() -> bridge.getWebView().loadUrl(link));
 
         // Android 15+ draws apps edge-to-edge. Keep the WebView inside the status, cutout and
         // navigation bars so Nextspace controls are never covered by notifications or gestures.
@@ -110,6 +121,21 @@ public class MainActivity extends BridgeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         NativeCallsPlugin.acceptIntent(this, intent);
+        // Already open: let the page decide, so a link never silently ends a call in progress.
+        String link = nextspaceLink(intent);
+        if (link != null) {
+            String script = "window.dispatchEvent(new CustomEvent('nextspace:open-link', { detail: "
+                + org.json.JSONObject.quote(link) + " }))";
+            bridge.getWebView().post(() -> bridge.getWebView().evaluateJavascript(script, null));
+        }
+    }
+
+    /** The https link this app was opened with, when it is one of Nextspace's own pages. */
+    private static String nextspaceLink(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return null;
+        android.net.Uri uri = intent.getData();
+        if (uri == null || !"https".equals(uri.getScheme()) || !"mail.nexternconsultancy.com".equals(uri.getHost())) return null;
+        return uri.toString();
     }
 
     @Override

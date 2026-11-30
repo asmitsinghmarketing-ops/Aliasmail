@@ -133,6 +133,21 @@ app.use('/api/auth', authRoutes);
 // Health check for the host (GoDaddy pings the site to see that the app started).
 app.get('/api/health', (req, res) => res.json({ ok: true }));
 
+// Android App Links: lets the installed Android app open https://…/join/… and other Nextspace
+// links itself. The fingerprint is the SHA-256 of the key every published APK is signed with
+// (client/android-tools/AndroidHome/debug.keystore, see client/scripts/release-android.mjs).
+app.get('/.well-known/assetlinks.json', (_req, res) => {
+  res.set('Cache-Control', 'public, max-age=3600');
+  res.json([{
+    relation: ['delegate_permission/common.handle_all_urls'],
+    target: {
+      namespace: 'android_app',
+      package_name: 'com.nexternconsultancy.nextspace',
+      sha256_cert_fingerprints: ['95:BD:C2:3C:A5:9C:F8:22:AE:41:0B:7E:2E:54:7E:79:BF:FE:AA:E2:59:81:8F:88:16:BD:E3:FC:54:D8:D4:06'],
+    },
+  }]);
+});
+
 // Public Android installer linked from /install. Keep it outside client/dist so Capacitor does not
 // package a copy of the APK inside itself. The stable URL always downloads the current tested build.
 const androidInstaller = path.resolve(config.clientDist, '../../downloads/nextspace-android.apk');

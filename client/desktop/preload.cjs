@@ -11,6 +11,10 @@ ipcRenderer.on('desktop:open-call', (_event, url) => {
   window.dispatchEvent(new CustomEvent('nextspace:desktop-open', { detail: pendingOpen }));
 });
 
+ipcRenderer.on('desktop:open-link', (_event, url) => {
+  if (typeof url === 'string') window.dispatchEvent(new CustomEvent('nextspace:open-link', { detail: url }));
+});
+
 contextBridge.exposeInMainWorld('nextspaceDesktop', Object.freeze({
   isDesktop: true,
   // Builds before 1.1 have no version here (and no self-updater): the site offers them a download.

@@ -22,8 +22,39 @@ const callNotifications = new Map();
 app.setName('Nextspace');
 app.setAppUserModelId('com.nexternconsultancy.nextspace.desktop');
 
+// nextspace://join/abc-defg-hij (or nextspace://open/?task=…) opens that page in this app. A
+// website can't hand an https link to a desktop app, so the page offers an "Open in the app" link.
+const PROTOCOL = 'nextspace';
+if (app.isPackaged) app.setAsDefaultProtocolClient(PROTOCOL);
+else app.setAsDefaultProtocolClient(PROTOCOL, process.execPath, [path.resolve(process.argv[1] || '.')]);
+
+/** The Nextspace page a nextspace:// argument points at, or null. Never leaves APP_ORIGIN. */
+function linkFromArgs(argv) {
+  const raw = (argv || []).find((arg) => typeof arg === 'string' && arg.toLowerCase().startsWith(`${PROTOCOL}://`));
+  if (!raw) return null;
+  try {
+    const link = new URL(raw);
+    const page = `/${link.hostname}${link.pathname}`.replace(/\/{2,}/g, '/');
+    const target = new URL(/^\/open\/?$/.test(page) ? '/' : page, APP_URL);
+    target.search = link.search;
+    if (target.origin !== APP_ORIGIN) return null;
+    // Only the pages a link can usefully open here (see the Android app's intent filter).
+    return target.pathname === '/' || /^\/join\/[a-z-]+\/?$/i.test(target.pathname) ? target.href : null;
+  } catch {
+    return null;
+  }
+}
+const launchLink = linkFromArgs(process.argv);
+
 if (!app.requestSingleInstanceLock()) app.quit();
-else app.on('second-instance', () => showMain());
+else {
+  app.on('second-instance', (_event, argv) => {
+    showMain();
+    const link = linkFromArgs(argv);
+    // The page decides, so a link never silently ends a call in progress.
+    if (link && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:open-link', link);
+  });
+}
 
 const iconPath = () => path.join(__dirname, 'assets', 'nextspace.png');
 
@@ -186,7 +217,8 @@ function createWindow() {
     mainWindow.hide();
   });
   mainWindow.on('focus', () => mainWindow.flashFrame(false));
-  void mainWindow.loadURL(APP_URL);
+  void mainWindow.loadURL(launchLink || APP_URL);
+  if (launchLink) mainWindow.show();
 }
 
 function rebuildTrayMenu() {

@@ -45,7 +45,12 @@ public class NativeScreenSharePlugin extends Plugin implements ScreenCaptureServ
         Intent service = new Intent(getContext(), ScreenCaptureService.class)
             .putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, result.getResultCode())
             .putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data);
-        ContextCompat.startForegroundService(getContext(), service);
+        try {
+            ContextCompat.startForegroundService(getContext(), service);
+        } catch (RuntimeException refused) {
+            call.reject("Android did not allow screen sharing right now");
+            return;
+        }
         JSObject response = new JSObject();
         response.put("started", true);
         call.resolve(response);

@@ -669,6 +669,8 @@ router.post('/:id/state', (req, res) => {
 router.post('/:id/media/fallback', (req, res) => {
   const { call, me } = peerFor(req);
   if (call.media === 'sfu') {
+    // Kept in the host's log: the whole room changes path, so the reason matters afterwards.
+    console.warn(`Call ${call.id}: ${me} moved the room from SFU to peer-to-peer: ${String(req.body?.reason || 'no reason given').slice(0, 160)}`);
     call.media = 'p2p';
     // Every participant must rebuild the P2P backup with a current relay sign-in. The ICE list
     // captured when they joined may predate TURN startup or be old after a long-running call.
