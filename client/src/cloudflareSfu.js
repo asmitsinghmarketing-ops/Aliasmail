@@ -108,7 +108,7 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
     publisher = value;
     pc.onconnectionstatechange = () => {
       value.connected = pc.connectionState === 'connected';
-      onState?.();
+      if (!closed) onState?.();
     };
     await pc.setLocalDescription(await pc.createOffer());
     await waitForIce(pc);
@@ -120,37 +120,43 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
       sessionDescription: description(pc.localDescription),
       tracks: available.map((name) => ({ location: 'local', mid: transceivers.get(name).mid, trackName: name })),
     });
+    if (closed || publisher?.pc !== pc) return pc.close();
     if (!result?.sessionDescription) throw new Error('Cloudflare did not answer the publishing offer');
     requireTracks(result, available.length, 'publish');
     await pc.setRemoteDescription(result.sessionDescription);
     transceivers.forEach((transceiver, name) => preferSmoothness(name, transceiver.sender));
     await waitForConnection(pc);
-    available.forEach((name) => publisher.published.add(name));
+    if (closed || publisher !== value) return pc.close();
+    available.forEach((name) => value.published.add(name));
     const call = await post(`/sfu/${encodeURIComponent(sessionId)}/ready`, { peerId, tracks: available });
-    onCall?.(call);
+    if (!closed && publisher === value) onCall?.(call);
   }
 
   async function addPublication(name, mediaTrack) {
+    if (closed) return undefined;
     if (!publisher) return publishInitial({ [name]: mediaTrack });
-    const current = publisher.transceivers.get(name);
+    const value = publisher;
+    const current = value.transceivers.get(name);
     if (current) return current.sender.replaceTrack(mediaTrack || null);
-    if (!mediaTrack || !publisher.sessionId) return undefined;
-    const transceiver = addSender(publisher.pc, name, mediaTrack, syncStream);
-    publisher.transceivers.set(name, transceiver);
-    await publisher.pc.setLocalDescription(await publisher.pc.createOffer());
-    await waitForIce(publisher.pc);
-    const result = await post(`/sfu/${encodeURIComponent(publisher.sessionId)}/tracks`, {
+    if (!mediaTrack || !value.sessionId) return undefined;
+    const transceiver = addSender(value.pc, name, mediaTrack, syncStream);
+    value.transceivers.set(name, transceiver);
+    await value.pc.setLocalDescription(await value.pc.createOffer());
+    await waitForIce(value.pc);
+    if (closed || publisher !== value) return undefined;
+    const result = await post(`/sfu/${encodeURIComponent(value.sessionId)}/tracks`, {
       peerId,
-      sessionDescription: description(publisher.pc.localDescription),
+      sessionDescription: description(value.pc.localDescription),
       tracks: [{ location: 'local', mid: transceiver.mid, trackName: name }],
     });
+    if (closed || publisher !== value) return undefined;
     if (!result?.sessionDescription) throw new Error(`Cloudflare did not add the ${name} track`);
     requireTracks(result, 1, 'publish');
-    await publisher.pc.setRemoteDescription(result.sessionDescription);
+    await value.pc.setRemoteDescription(result.sessionDescription);
     preferSmoothness(name, transceiver.sender);
-    publisher.published.add(name);
-    const call = await post(`/sfu/${encodeURIComponent(publisher.sessionId)}/ready`, { peerId, tracks: [name] });
-    onCall?.(call);
+    value.published.add(name);
+    const call = await post(`/sfu/${encodeURIComponent(value.sessionId)}/ready`, { peerId, tracks: [name] });
+    if (!closed && publisher === value) onCall?.(call);
     return undefined;
   }
 
@@ -162,11 +168,11 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
     subscriber = value;
     pc.ontrack = ({ track, transceiver }) => {
       const locator = value.mids.get(transceiver.mid);
-      if (locator) onMedia?.(locator.peerId, locator.name, track);
+      if (locator) onMedia?.(locator.peerId, locator.name, track, locator.sessionId);
     };
     pc.onconnectionstatechange = () => {
       value.connected = pc.connectionState === 'connected';
-      onState?.();
+      if (!closed) onState?.();
     };
     return value;
   }
@@ -185,37 +191,46 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
     }
     if (!wanted.length) return;
     const receiving = await ensureSubscriber();
+    if (closed || subscriber !== receiving) return;
     const fresh = wanted.filter(({ key }) => !receiving.subscriptions.has(key));
     if (!fresh.length) return;
-    let result;
-    try {
-      result = await post(`/sfu/${encodeURIComponent(receiving.sessionId)}/tracks`, {
-        peerId,
-        tracks: fresh.map(({ sessionId, name }) => ({ location: 'remote', sessionId, trackName: name })),
-      });
-    } catch (err) {
-      // 403: someone republished (joined on another device, reconnected) after this room update
-      // was sent. That is not a media failure here: the next room update names their new
-      // session. Treating it as one used to tear down this device's working media too, which
-      // made everyone else republish, until the whole meeting dropped to the peer-to-peer backup.
-      if (err?.status === 403) return;
-      throw err;
-    }
-    const results = requireTracks(result, fresh.length, 'subscribe to');
-    fresh.forEach((item, index) => {
-      const mid = results[index]?.mid;
-      if (mid !== undefined && !results[index]?.errorCode) {
-        receiving.mids.set(String(mid), item);
-        receiving.subscriptions.add(item.key);
+    let successful = 0;
+    const BATCH_SIZE = 64;
+    for (let start = 0; start < fresh.length; start += BATCH_SIZE) {
+      const batch = fresh.slice(start, start + BATCH_SIZE);
+      let result;
+      try {
+        result = await post(`/sfu/${encodeURIComponent(receiving.sessionId)}/tracks`, {
+          peerId,
+          tracks: batch.map(({ sessionId, name }) => ({ location: 'remote', sessionId, trackName: name })),
+        });
+      } catch (err) {
+        // 403 means a publication was replaced after the room update. Leave that batch for the
+        // next room update rather than treating the working subscriber as a media failure.
+        if (err?.status === 403) continue;
+        throw err;
       }
-    });
-    if (!result?.sessionDescription) throw new Error('Cloudflare did not offer the subscribed tracks');
-    await receiving.pc.setRemoteDescription(result.sessionDescription);
-    await receiving.pc.setLocalDescription(await receiving.pc.createAnswer());
-    await waitForIce(receiving.pc);
-    await post(`/sfu/${encodeURIComponent(receiving.sessionId)}/renegotiate`, {
-      peerId, sessionDescription: description(receiving.pc.localDescription),
-    });
+      if (closed || subscriber !== receiving) return;
+      const results = requireTracks(result, batch.length, 'subscribe to');
+      batch.forEach((item, index) => {
+        const mid = results[index]?.mid;
+        if (mid !== undefined && !results[index]?.errorCode) {
+          receiving.mids.set(String(mid), item);
+          receiving.subscriptions.add(item.key);
+          successful += 1;
+        }
+      });
+      if (result?.sessionDescription) {
+        await receiving.pc.setRemoteDescription(result.sessionDescription);
+        await receiving.pc.setLocalDescription(await receiving.pc.createAnswer());
+        await waitForIce(receiving.pc);
+        await post(`/sfu/${encodeURIComponent(receiving.sessionId)}/renegotiate`, {
+          peerId,
+          sessionDescription: description(receiving.pc.localDescription),
+        });
+      }
+    }
+    if (!successful) return;
   }
 
   return {

@@ -23,9 +23,9 @@ import { db } from '../store.js';
 const router = Router();
 router.use(requireAuth());
 
-// Cloudflare SFU carries the media. Twelve keeps full-room browser bandwidth and free-tier usage
-// reasonable while allowing a proper team meeting rather than the old six-person P2P ceiling.
-export const MAX_PEOPLE = 12;
+// Cloudflare SFU carries the media. Fifty allows practical team meetings and large team stand-ups;
+// P2P is used only for the individual fallback endpoint.
+export const MAX_PEOPLE = 50;
 const RING_MS = 60_000;
 // Tests shorten these so reconnect behaviour can be exercised without a minute-long test. Production
 // always uses the conservative values below.
@@ -68,12 +68,14 @@ const publicCall = (call, { forGuest = false } = {}) => ({
   code: call.code || null,
   title: call.title || null, // a scheduled meeting's name
   media: call.media,
+  revision: call.revision,
   invited: forGuest ? [] : [...call.invited].map(([address, invite]) => ({ address, name: nameOf(address), status: invite.status })),
   peers: [...call.peers].map(([id, peer]) => ({
     id, address: forGuest && !isGuest(peer.address) ? '' : peer.address, name: nameIn(call, peer.address), guest: isGuest(peer.address),
+    media: call.media === 'sfu' && peer.media === 'p2p' ? 'p2p' : call.media,
     muted: peer.muted, camera: peer.camera, sharing: peer.sharing, hand: peer.hand, recording: peer.recording,
     reaction: reactionOf(peer),
-    ...(peer.sfu?.publisher?.ready && {
+    ...(peer.media !== 'p2p' && peer.sfu?.publisher?.ready && {
       sfu: { sessionId: peer.sfu.publisher.sessionId, tracks: [...peer.sfu.publisher.tracks] },
     }),
   })),
@@ -99,6 +101,7 @@ export function iceServersFor(who, settings = config.calls, now = Date.now()) {
 
 /** Tell everyone in the call how it stands now. Windows work out what changed from this. */
 function tell(call, { refreshIce = false } = {}) {
+  call.revision += 1;
   const view = publicCall(call);
   const guestView = publicCall(call, { forGuest: true });
   for (const address of new Set([...call.peers.values()].map((peer) => peer.address))) {
@@ -176,6 +179,7 @@ function ring(call, addresses) {
 function addPeer(call, address, id = crypto.randomUUID()) {
   call.peers.set(id, {
     address, muted: false, camera: false, sharing: false, hand: false, recording: false, lastSeen: Date.now(),
+    media: 'sfu',
     sfu: { sessions: new Map(), publisher: null },
   });
   return id;
@@ -243,7 +247,7 @@ function createCall(from, { to = [], video = false, meeting = false, code = null
     id: crypto.randomUUID(), from, fromName: nameOf(from), video: Boolean(video), status: to.length ? 'ringing' : 'active', reason: null,
     createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + RING_MS).toISOString(),
     invited: new Map(), peers: new Map(), dropped: new Map(), guests: new Map(), connected: false, code: null, title,
-    media: cloudflareSfuEnabled() ? 'sfu' : 'p2p',
+    media: cloudflareSfuEnabled() ? 'sfu' : 'p2p', revision: 0,
   };
   calls.set(call.id, call);
   if (meeting) giveLink(call, code);
@@ -516,8 +520,17 @@ function relay(call, from, body) {
   callEvents.emit('signal', to.address, { id: call.id, from, to: String(body.to), data });
 }
 
-function joinAsMember(call, me, res) {
+function joinAsMember(call, me, req, res) {
   if (call.status === 'ended') throw new HttpError(409, 'This call has already ended');
+  const requestedPeerId = String(req.body?.peerId || '').trim();
+  if (requestedPeerId) {
+    const existing = call.peers.get(requestedPeerId);
+    if (existing) {
+      if (existing.address !== me) throw new HttpError(404, 'You are not in this call');
+      existing.lastSeen = Date.now();
+      return res.json({ call: publicCall(call), peerId: requestedPeerId, iceServers: iceServersFor(me) });
+    }
+  }
   if (seats(call) >= MAX_PEOPLE) throw new HttpError(409, `This call is full (${MAX_PEOPLE} people)`);
   const invite = call.invited.get(me);
   if (invite) {
@@ -526,7 +539,9 @@ function joinAsMember(call, me, res) {
   } else if (call.from !== me) {
     call.invited.set(me, { status: 'joined', timer: null }); // came in with the meeting link
   }
-  const peerId = addPeer(call, me);
+  const peerId = requestedPeerId && /^[a-zA-Z0-9_-]{8,128}$/.test(requestedPeerId)
+    ? addPeer(call, me, requestedPeerId)
+    : addPeer(call, me);
   call.status = 'active';
   call.connected = true;
   // Stops it ringing in this person's other windows and devices.
@@ -575,7 +590,7 @@ router.post('/', (req, res) => {
 router.post('/code/:code/join', (req, res) => {
   const me = personOf(req.user);
   const live = liveByCode(req.params.code);
-  if (live) return joinAsMember(live, me, res);
+  if (live) return joinAsMember(live, me, req, res);
   const scheduled = scheduledByCode(req.params.code);
   if (!scheduled) throw new HttpError(404, 'This meeting has ended or the link is wrong');
   const { call, peerId } = createCall(me, { video: true, meeting: true, code: scheduled.code, title: scheduled.title });
@@ -589,7 +604,7 @@ router.get('/:id', (req, res) => {
 
 router.post('/:id/join', (req, res) => {
   const { call, me } = callFor(req);
-  joinAsMember(call, me, res);
+  joinAsMember(call, me, req, res);
 });
 
 router.post('/:id/rejoin', (req, res) => {
@@ -665,15 +680,15 @@ router.post('/:id/state', (req, res) => {
   res.json(publicCall(call));
 });
 
-/** An SFU negotiation failed for one endpoint: every participant must move to the same topology. */
+/** An SFU negotiation failed for one endpoint: bridge only that participant over P2P/TURN. */
 router.post('/:id/media/fallback', (req, res) => {
-  const { call, me } = peerFor(req);
-  if (call.media === 'sfu') {
-    // Kept in the host's log: the whole room changes path, so the reason matters afterwards.
-    console.warn(`Call ${call.id}: ${me} moved the room from SFU to peer-to-peer: ${String(req.body?.reason || 'no reason given').slice(0, 160)}`);
-    call.media = 'p2p';
-    // Every participant must rebuild the P2P backup with a current relay sign-in. The ICE list
-    // captured when they joined may predate TURN startup or be old after a long-running call.
+  const { call, me, peer } = peerFor(req);
+  if (call.media === 'sfu' && peer.media !== 'p2p') {
+    console.warn(`Call ${call.id}: ${me} is using the peer-to-peer media bridge: ${String(req.body?.reason || 'no reason given').slice(0, 160)}`);
+    peer.media = 'p2p';
+    if (peer.sfu?.publisher) peer.sfu.publisher.ready = false;
+    // Everyone needs current relay credentials, but healthy endpoints remain on the SFU and open
+    // only one direct connection to this participant.
     tell(call, { refreshIce: true });
   }
   res.json({ call: publicCall(call), iceServers: iceServersFor(me) });
@@ -803,8 +818,9 @@ guestRouter.post('/:code/state', (req, res) => {
 
 guestRouter.post('/:code/media/fallback', (req, res) => {
   const { call, peer } = guestPeer(req);
-  if (call.media === 'sfu') {
-    call.media = 'p2p';
+  if (call.media === 'sfu' && peer.media !== 'p2p') {
+    peer.media = 'p2p';
+    if (peer.sfu?.publisher) peer.sfu.publisher.ready = false;
     tell(call, { refreshIce: true });
   }
   res.json({ call: publicCall(call, { forGuest: true }), iceServers: iceServersFor(peer.address) });

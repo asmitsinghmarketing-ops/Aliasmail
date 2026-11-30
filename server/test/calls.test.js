@@ -57,6 +57,7 @@ test.before(async () => {
       ...process.env, PORT: String(PORT), DATA_FILE: path.join(dir, 'db.json'), DATABASE_URL: '', NODE_ENV: 'test', IP_LOCATION: 'off',
       JWT_SECRET: 'calls-test-secret', MAIL_USER: ADMIN.email, MAIL_PASSWORD: '', MAIL_BRIDGE_URL: '', MAIL_BRIDGE_TOKEN: '', MAIL_TRANSPORT: 'direct',
       ADMIN_EMAIL: ADMIN.email, ADMIN_PASSWORD: ADMIN.password, CALL_TURN_URLS: 'turn:turn.example.com:3478', CALL_TURN_SECRET: TURN_SECRET,
+      CLOUDFLARE_TURN_KEY_ID: '', CLOUDFLARE_TURN_API_TOKEN: '', CLOUDFLARE_SFU_APP_ID: 'calls-test-app', CLOUDFLARE_SFU_APP_SECRET: 'calls-test-secret',
     },
     stdio: 'ignore',
   });
@@ -109,11 +110,15 @@ test('a call rings, connects, passes connection details between windows, and end
   const room = await waitFor(john.got, (m) => m.type === 'call-room' && m.call.peers.length === 2);
   assert.equal(room.call.status, 'active');
 
-  // If any endpoint cannot negotiate the SFU, the whole room moves to the same tested backup path.
+  // If one endpoint cannot negotiate the SFU, only it gets a P2P/TURN bridge to the room.
   const fallback = await json('john', `/calls/${started.call.id}/media/fallback`, { peerId: started.peerId });
-  assert.equal(fallback.call.media, 'p2p');
+  assert.equal(fallback.call.media, 'sfu');
+  assert.equal(fallback.call.peers.find((peer) => peer.id === started.peerId).media, 'p2p');
+  assert.equal(fallback.call.peers.find((peer) => peer.id === joined.peerId).media, 'sfu');
   assert.ok(fallback.iceServers.some((server) => String(server.urls).includes('turn:')));
-  const fallbackRoom = await waitFor(mary.got, (m) => m.type === 'call-room' && m.call.id === started.call.id && m.call.media === 'p2p');
+  const fallbackRoom = await waitFor(mary.got, (m) => m.type === 'call-room' && m.call.id === started.call.id
+    && m.call.peers.find((peer) => peer.id === started.peerId)?.media === 'p2p');
+  assert.equal(fallbackRoom.call.media, 'sfu');
   assert.ok(fallbackRoom.iceServers.some((server) => String(server.urls).includes('turn:')));
 
   const sent = await call('john', `/calls/${started.call.id}/signal`, { peerId: started.peerId, to: joined.peerId, data: { description: { type: 'offer', sdp: 'x' } } });
@@ -121,7 +126,11 @@ test('a call rings, connects, passes connection details between windows, and end
   const signal = await waitFor(mary.got, (m) => m.type === 'call-signal');
   assert.deepEqual([signal.from, signal.to, signal.data.description.sdp], [started.peerId, joined.peerId, 'x']);
 
-  await call('mary', `/calls/${started.call.id}/state`, { peerId: joined.peerId, muted: true, camera: true, sharing: true, hand: true, recording: true });
+  const stateBefore = room.call.revision;
+  const changedState = await json('mary', `/calls/${started.call.id}/state`, { peerId: joined.peerId, muted: true, camera: true, sharing: true, hand: true, recording: true });
+  assert.ok(changedState.revision > stateBefore);
+  const unchangedState = await json('mary', `/calls/${started.call.id}/state`, { peerId: joined.peerId, muted: true, camera: true, sharing: true, hand: true, recording: true });
+  assert.equal(unchangedState.revision, changedState.revision);
   const updated = await waitFor(john.got, (m) => m.type === 'call-room' && m.call.peers.some((peer) => peer.muted));
   assert.deepEqual(['muted', 'camera', 'sharing', 'hand', 'recording'].map((key) => updated.call.peers.find((peer) => peer.id === joined.peerId)[key]), [true, true, true, true, true]);
 
@@ -171,6 +180,34 @@ test('nobody outside a call can see it, join it, or speak for someone in it', as
   assert.equal((await call('john', '/calls', { to: [] })).status, 400);
 });
 
+test('simultaneous join retries are idempotent and the room supports large bursts', async () => {
+  const started = await json('john', '/calls', { to: [], meeting: true });
+  const code = started.call.code;
+  const id = started.call.id;
+
+  const first = await json('mary', `/calls/code/${code}/join`, { peerId: 'mary-retry-id-123' });
+  const retried = await json('mary', `/calls/code/${code}/join`, { peerId: 'mary-retry-id-123' });
+  assert.equal(first.peerId, 'mary-retry-id-123');
+  assert.equal(retried.peerId, first.peerId);
+  assert.equal(retried.call.peers.length, 2);
+
+  const otherNames = ['sara', 'omar', 'lena', 'noah', 'tom', 'uma', 'ivy', 'zane', 'maya', 'liam'];
+  const joined = await Promise.all(otherNames.map((name) =>
+    call(name, `/calls/code/${code}/join`, { peerId: `${name}-join-id` }),
+  ));
+  const joinStatuses = joined.map((response) => response.status);
+  assert.ok(joined.every((response) => [200, 201].includes(response.status)),
+    `unexpected join statuses: ${JSON.stringify(joinStatuses)}`);
+  const overLimit = await call('emma', `/calls/code/${code}/join`, { peerId: 'emma-join-id' });
+  assert.equal(overLimit.status, 200);
+
+  await call('mary', `/calls/${started.call.id}/leave`, { peerId: first.peerId });
+  await Promise.all(otherNames.map((name) =>
+    call(name, `/calls/${id}/leave`, { peerId: `${name}-join-id` }),
+  ));
+  await call('john', `/calls/${id}/leave`, { peerId: started.peerId });
+});
+
 test('declining or cancelling ends a call nobody joined, and tells everyone why', async () => {
   const john = await listen('john');
   const mary = await listen('mary');
@@ -207,5 +244,5 @@ test('a group call carries on when one person leaves or declines, and has a size
   await call('john', `/calls/${id}/leave`, { peerId: started.peerId });
   await call('mary', `/calls/${id}/leave`, { peerId: mary.peerId });
 
-  assert.equal((await call('john', '/calls', { to: PEOPLE.filter((name) => name !== 'john').map((name) => `${name}@example.com`) })).status, 400);
+  assert.equal((await call('john', '/calls', { to: PEOPLE.filter((name) => name !== 'john').map((name) => `${name}@example.com`) })).status, 201);
 });

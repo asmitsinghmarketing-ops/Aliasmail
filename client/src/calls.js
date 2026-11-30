@@ -15,13 +15,12 @@ const CHECK_IN_MS = 15_000;
 const NETWORK_SAMPLE_MS = 4_000;
 const RECONNECT_AFTER_MS = 5_000;
 // After a repaired SFU endpoint stays healthy for this long, a later network handoff gets its own
-// repair attempt instead of immediately moving the whole room to the peer-to-peer backup.
+// repair attempt instead of immediately bridging this participant over P2P/TURN.
 const SFU_STABLE_MS = 15_000;
-// Waits before each repair of a failed SFU endpoint, before the room falls back to peer-to-peer.
-// The fallback moves everyone, so one phone on a slow or switching network gets about a minute.
+// Waits before each repair of a failed SFU endpoint, before that endpoint uses the P2P/TURN bridge.
 const SFU_REPAIR_WAITS_MS = [1_200, 4_000, 8_000, 15_000, 30_000];
-// Without a TURN relay the peer-to-peer backup can't connect two devices on the same Wi-Fi (or
-// behind most office and mobile networks), so the room stays on the SFU and keeps retrying.
+// Without a TURN relay the bridge can't reliably cross office and mobile networks, so the endpoint
+// stays on the SFU and keeps retrying.
 const SFU_RETRY_WITHOUT_RELAY_MS = 30_000;
 // Still not connected after this long: it's not going to work by itself, so say why.
 const STUCK_AFTER_MS = 20_000;
@@ -89,10 +88,13 @@ let checkIn = null;
 let networkSampler = null;
 let endedTimer = null;
 let attempt = 0; // Bumped to abandon a call still being set up.
+let stateWork = Promise.resolve();
+let callRevision = -1;
 let rejoining = false;
 let wakeLock = null;
 let sfu = null;
 let sfuMedia = new Map(); // peer id -> { audio, camera, screen }
+let sfuSources = new Map(); // peer id -> current publisher session id
 let sfuProblemShown = false;
 let sfuNetwork = new WeakMap();
 let sfuRetryCount = 0;
@@ -102,12 +104,23 @@ let sfuStableTimer = null;
 const tracks = { audio: () => mic, camera: () => camera, screen: () => screen };
 
 const usesSfu = () => state.call?.media === 'sfu';
+const localUsesSfu = (call = state.call) => call?.media === 'sfu'
+  && call.peers.find((peer) => peer.id === state.me)?.media !== 'p2p';
+const needsP2p = (peerId, call = state.call) => call?.media !== 'sfu'
+  || call?.peers.find((peer) => peer.id === state.me)?.media === 'p2p'
+  || call?.peers.find((peer) => peer.id === peerId)?.media === 'p2p';
 
-function receiveSfuTrack(peerId, name, track) {
+function receiveSfuTrack(peerId, name, track, sessionId) {
+  if (sfuSources.get(peerId) !== sessionId) {
+    track.stop();
+    return;
+  }
   const media = sfuMedia.get(peerId) || {};
   const stream = new MediaStream([track]);
+  const previous = media[name];
   media[name] = stream;
   sfuMedia.set(peerId, media);
+  previous?.getTracks().forEach((oldTrack) => oldTrack.stop());
   track.onended = () => {
     if (sfuMedia.get(peerId)?.[name] !== stream) return;
     delete media[name];
@@ -120,10 +133,8 @@ function reportSfuError(err) {
   if (state.phase !== 'in-call') return;
   clearTimeout(sfuStableTimer);
   sfuStableTimer = null;
-  // A short network handoff or a failed renegotiation must not move every participant away from
-  // SFU: the fallback switches the whole room to peer-to-peer, where each phone uploads one copy of
-  // its video per person, which is what makes larger meetings lag. Repair this endpoint a few times
-  // with backoff first; only a persistent failure changes the room topology.
+  // A short network handoff or failed renegotiation should repair the SFU endpoint first. Only a
+  // persistent failure gives this participant a P2P/TURN bridge; everyone else remains on the SFU.
   const relayAvailable = iceServers.some(({ urls }) => (Array.isArray(urls) ? urls : [urls])
     .some((url) => /^turns?:/i.test(String(url || ''))));
   const repairing = sfuRetryCount < SFU_REPAIR_WAITS_MS.length;
@@ -151,14 +162,14 @@ function reportSfuError(err) {
   }
   if (sfuProblemShown) return;
   sfuProblemShown = true;
-  set({ notice: 'Cloudflare media couldn’t connect, so this meeting is switching to its backup connection.' });
+  set({ notice: 'Cloudflare media couldn’t connect on this device, so it is switching to the call relay.' });
   transport?.post('/media/fallback', { peerId: state.me, reason: String(err?.message || '').slice(0, 160) })
     .then((result) => applyCall(result.call || result, result.iceServers))
     .catch(() => {});
 }
 
 function ensureSfu() {
-  if (!usesSfu() || sfu || !transport || state.phase !== 'in-call') return;
+  if (!localUsesSfu() || sfu || !transport || state.phase !== 'in-call') return;
   sfu = createCloudflareSfu({
     post: transport.post,
     peerId: state.me,
@@ -197,7 +208,13 @@ const mediaError = (err, what) => {
 // `exact` when picked during a call (fail loudly if it's gone); `ideal` for a remembered choice
 // (that device if it's still there, otherwise the default one).
 const deviceConstraint = (deviceId, exact) => deviceId && { deviceId: exact ? { exact: deviceId } : { ideal: deviceId } };
-const micOptions = (deviceId, exact = true) => ({ echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...deviceConstraint(deviceId, exact) });
+const micOptions = (deviceId, exact = true) => ({
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+  channelCount: { ideal: 1 },
+  ...deviceConstraint(deviceId, exact),
+});
 const cameraOptions = (deviceId, exact = true) => ({ width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 }, ...deviceConstraint(deviceId, exact) });
 
 /* The microphone, speaker and camera picked last time, kept on this computer for the next call. */
@@ -365,12 +382,26 @@ export function guestTransport({ code, guestId, token, subscribe }) {
   };
 }
 
+function postState(body) {
+  if (state.phase !== 'in-call' || rejoining || !transport) return Promise.resolve();
+  const mine = attempt;
+  const via = transport;
+  const callId = state.call?.id;
+  stateWork = stateWork.catch(() => {}).then(async () => {
+    if (mine !== attempt || via !== transport || state.phase !== 'in-call' || state.call?.id !== callId) return;
+    try {
+      const call = await via.post('/state', { peerId: state.me, ...body });
+      if (mine === attempt && via === transport) applyCall(call);
+    } catch (err) {
+      // The server no longer has this window in the call: get back in. Anything else: the next check-in tries again.
+      if (mine === attempt && via === transport && err?.status === 404) await rejoin();
+    }
+  });
+  return stateWork;
+}
+
 function sendState() {
-  if (state.phase !== 'in-call' || rejoining || !transport) return;
-  transport.post('/state', { peerId: state.me, muted: state.muted, camera: state.cameraOn, sharing: state.sharing, hand: state.hand, recording: state.recording })
-    .then(applyCall)
-    // The server no longer has this window in the call: get back in. Anything else: the next check-in tries again.
-    .catch((err) => err?.status === 404 && rejoin());
+  return postState({ muted: state.muted, camera: state.cameraOn, sharing: state.sharing, hand: state.hand, recording: state.recording });
 }
 
 /**
@@ -399,6 +430,7 @@ async function rejoin() {
   sfu?.close();
   sfu = null;
   sfuMedia = new Map();
+  sfuSources = new Map();
   sfuProblemShown = false;
   sfuRetryCount = 0;
   clearTimeout(sfuRetryTimer);
@@ -514,7 +546,7 @@ async function sampleConnection(connection) {
 
 async function sampleNetwork() {
   if (state.phase !== 'in-call') return;
-  if (usesSfu()) {
+  if (localUsesSfu()) {
     const holders = (sfu?.peerConnections() || []).map((pc) => {
       let holder = sfuNetwork.get(pc);
       if (!holder) {
@@ -527,6 +559,8 @@ async function sampleNetwork() {
     const qualities = holders.filter(({ pc }) => pc.connectionState === 'connected').map((holder) => holder.network?.quality || 'unknown');
     const networkQuality = qualities.includes('poor') ? 'poor' : qualities.includes('fair') ? 'fair' : qualities.includes('good') ? 'good' : 'unknown';
     if (state.networkQuality !== networkQuality) set({ networkQuality });
+    await Promise.all([...connections.values()].map((connection) => sampleConnection(connection).catch(() => {})));
+    tuneSenders();
     publishPeers();
     return;
   }
@@ -554,10 +588,9 @@ function limitBitrate(sender, maxBitrate) {
 }
 
 function setChannel(slot, track) {
-  if (usesSfu()) {
+  if (localUsesSfu()) {
     ensureSfu();
     sfu?.replace(slot, track).catch(() => {});
-    return;
   }
   const index = SLOTS.indexOf(slot);
   for (const connection of connections.values()) {
@@ -569,6 +602,10 @@ const RESEND_OFFER_MS = 8_000;
 
 async function offer(connection, options) {
   const { pc } = connection;
+  if (pc.signalingState !== 'stable') {
+    connection.restartPending ||= Boolean(options?.iceRestart);
+    return;
+  }
   await pc.setLocalDescription(await pc.createOffer(options));
   send(connection, { description: pc.localDescription });
   // No answer yet: the other window may not have been listening when it arrived. Ask again.
@@ -581,9 +618,14 @@ async function offer(connection, options) {
 }
 
 function recover(connection) {
+  if (connections.get(connection.id) !== connection || connection.recoverQueued) return;
   connection.recoveredAt = Date.now();
-  if (connection.initiator) offer(connection, { iceRestart: true }).catch(() => {});
-  else send(connection, { restart: true });
+  if (connection.initiator) {
+    connection.recoverQueued = true;
+    connection.work = connection.work.catch(() => {}).then(() => offer(connection, { iceRestart: true })).catch(() => {}).finally(() => {
+      connection.recoverQueued = false;
+    });
+  } else send(connection, { restart: true });
 }
 
 function closeSharePopup(event){
@@ -598,6 +640,7 @@ function connect(id) {
   const connection = {
     id, pc, initiator: state.me > id, media: {}, waiting: [], outgoing: [], outgoingTimer: null, retryTimer: null,
     work: Promise.resolve(), sending: Promise.resolve(), since: Date.now(), stuckTimer: null, warned: false,
+    recoverQueued: false, restartPending: false,
   };
   connections.set(id, connection);
   const watchStuck = () => {
@@ -632,7 +675,7 @@ function connect(id) {
     pc.addTransceiver('video', { direction: 'sendrecv' });
     pc.addTransceiver('video', { direction: 'sendrecv' });
     fillChannels(connection);
-    offer(connection).catch(() => recover(connection));
+    connection.work = connection.work.then(() => offer(connection)).catch(() => {});
   }
   return connection;
 }
@@ -656,12 +699,17 @@ async function handleSignal(connection, data) {
   }
   if (data.description) {
     await pc.setRemoteDescription(data.description);
+    if (data.description.type === 'answer') clearTimeout(connection.offerTimer);
     if (data.description.type === 'offer') {
       fillChannels(connection);
       await pc.setLocalDescription(await pc.createAnswer());
       send(connection, { description: pc.localDescription });
     }
     for (const candidate of connection.waiting.splice(0)) await pc.addIceCandidate(candidate).catch(() => {});
+    if (data.description.type === 'answer' && connection.restartPending) {
+      connection.restartPending = false;
+      await offer(connection, { iceRestart: true });
+    }
     publishPeers();
   }
   for (const candidate of data.candidates || []) {
@@ -676,7 +724,27 @@ function publishPeers() {
     const pcs = sfu?.peerConnections() || [];
     const connected = pcs.some((pc) => pc.connectionState === 'connected');
     const connecting = pcs.some((pc) => ['new', 'connecting'].includes(pc.connectionState));
+    const stuckNames = [];
     const peers = state.call.peers.filter((peer) => peer.id !== state.me).map((peer) => {
+      if (needsP2p(peer.id)) {
+        const connection = connections.get(peer.id);
+        const stuck = Boolean(connection?.since && Date.now() - connection.since >= STUCK_AFTER_MS);
+        if (stuck && !connection.warned) {
+          connection.warned = true;
+          stuckNames.push(peer.name);
+        }
+        return {
+          ...peer,
+          connection: connection?.pc.connectionState || 'new',
+          stuck,
+          networkQuality: connection?.network?.quality || 'unknown',
+          networkRttMs: connection?.network?.rttMs || 0,
+          packetLoss: connection?.network?.loss || 0,
+          audio: connection?.media.audio || null,
+          cameraStream: connection?.media.camera || null,
+          screenStream: connection?.media.screen || null,
+        };
+      }
       const media = sfuMedia.get(peer.id) || {};
       return {
         ...peer,
@@ -690,7 +758,15 @@ function publishPeers() {
         screenStream: media.screen || null,
       };
     });
-    set({ peers });
+    const bridgeRecovered = state.call.peers.find((peer) => peer.id === state.me)?.media === 'p2p'
+      && peers.some((peer) => peer.connection === 'connected')
+      && state.notice === 'Cloudflare media couldn’t connect on this device, so it is switching to the call relay.';
+    const relayAvailable = iceServers.some(({ urls }) => (Array.isArray(urls) ? urls : [urls])
+      .some((url) => /^turns?:/i.test(String(url || ''))));
+    const stuckNotice = relayAvailable
+      ? `Can’t establish a media path to ${stuckNames.join(', ')}, even with the call relay configured. The call is retrying; try another network if this continues.`
+      : `Can’t connect to ${stuckNames.join(', ')}. Try another network or configure a TURN call relay.`;
+    set({ peers, ...(bridgeRecovered && { notice: '' }), ...(stuckNames.length && { notice: stuckNotice }) });
     return;
   }
   const stuckNames = [];
@@ -756,7 +832,7 @@ function catchUp() {
   if (state.notice === OFFLINE_NOTICE) set({ notice: '' });
   sendState();
   transport?.refresh?.().then(applyCall).catch(() => {});
-  if (usesSfu() && !sfu) {
+  if (localUsesSfu() && !sfu) {
     ensureSfu();
     sfu?.sync(state.call).catch(() => {});
   }
@@ -791,6 +867,8 @@ function tearDown() {
   stopControlLive?.();
   stopControlLive = null;
   attempt++;
+  stateWork = Promise.resolve();
+  callRevision = -1;
   rejoining = false;
   letSleep();
   clearInterval(checkIn);
@@ -804,6 +882,7 @@ function tearDown() {
   sfu?.close();
   sfu = null;
   sfuMedia = new Map();
+  sfuSources = new Map();
   sfuProblemShown = false;
   sfuRetryCount = 0;
   clearTimeout(sfuRetryTimer);
@@ -825,6 +904,9 @@ function finish(reason) {
 /** The server's view of the call: connect to whoever is new, drop whoever has gone. */
 function applyCall(call, servers) {
   if (state.phase !== 'in-call' || call.id !== state.call?.id) return;
+  const revision = Number(call.revision);
+  if (Number.isFinite(revision) && revision < callRevision) return;
+  if (Number.isFinite(revision)) callRevision = revision;
   if (call.status === 'ended') return finish(call.reason);
   if (Array.isArray(servers) && servers.length) iceServers = servers;
   const others = call.peers.filter((peer) => peer.id !== state.me);
@@ -834,16 +916,42 @@ function applyCall(call, servers) {
   else if (state.control?.role === 'controller' && !others.find((peer) => peer.id === state.control.peer)?.sharing) endControl();
   for (const id of [...connections.keys()]) if (!ids.has(id)) disconnect(id);
   for (const id of [...sfuMedia.keys()]) if (!ids.has(id)) sfuMedia.delete(id);
+  for (const id of [...sfuSources.keys()]) if (!ids.has(id)) sfuSources.delete(id);
+  for (const peer of others) {
+    const source = peer.sfu?.sessionId || null;
+    if (sfuSources.get(peer.id) !== source) {
+      Object.values(sfuMedia.get(peer.id) || {}).forEach((stream) => stream?.getTracks().forEach((track) => track.stop()));
+      sfuMedia.delete(peer.id);
+      if (source) sfuSources.set(peer.id, source);
+      else sfuSources.delete(peer.id);
+    }
+  }
   set({ call, startedAt: state.startedAt || (others.length ? Date.now() : null) });
   if (call.media === 'sfu') {
-    [...connections.keys()].forEach(disconnect);
-    ensureSfu();
-    sfu?.sync(call).catch(() => {});
+    const localSfu = call.peers.find((peer) => peer.id === state.me)?.media !== 'p2p';
+    for (const peer of others) {
+      if (needsP2p(peer.id, call)) connect(peer.id);
+      else disconnect(peer.id);
+    }
+    if (localSfu) {
+      ensureSfu();
+      sfu?.sync(call).catch(() => {});
+    } else if (sfu) {
+      sfu.close();
+      sfu = null;
+      sfuMedia = new Map();
+      sfuSources = new Map();
+      sfuNetwork = new WeakMap();
+      clearTimeout(sfuStableTimer);
+      sfuStableTimer = null;
+    }
+    tuneSenders();
   } else {
     if (sfu) {
       sfu.close();
       sfu = null;
       sfuMedia = new Map();
+      sfuSources = new Map();
       sfuNetwork = new WeakMap();
       clearTimeout(sfuStableTimer);
       sfuStableTimer = null;
@@ -859,7 +967,7 @@ function onLive(message) {
   else if (message.type === 'call-signal' && message.id === state.call?.id && message.to === state.me && message.data?.chat) {
     addChat([message.data.chat], !chatOpen);
   } else if (message.type === 'call-signal' && message.id === state.call?.id && message.to === state.me) {
-    if (usesSfu()) return;
+    if (!needsP2p(message.from)) return;
     const connection = connect(message.from);
     connection.work = connection.work.then(() => handleSignal(connection, message.data)).catch(() => {});
   } else if (message.type === 'open' && state.call) {
@@ -871,6 +979,8 @@ function onLive(message) {
 function enter({ call, peerId, iceServers: servers }, notice, via, { muted = false } = {}) {
   iceServers = servers;
   transport = via || memberTransport(call.id);
+  stateWork = Promise.resolve();
+  callRevision = -1;
   clearTimeout(endedTimer);
   const saved = savedDevices();
   set({ phase: 'in-call', call, me: peerId, notice, muted, hand: false, recording: false, guest: transport.guest, startedAt: null, speakerDevice: saved.audiooutput || 'default', cameraDevice: saved.videoinput });
@@ -937,7 +1047,7 @@ export const REACTIONS = ['👍', '❤️', '😂', '😮', '👏', '🎉', '�
 /** A quick emoji everyone sees float up for a moment. */
 export function react(emoji) {
   if (state.phase !== 'in-call' || !REACTIONS.includes(emoji)) return Promise.resolve();
-  return transport.post('/state', { peerId: state.me, reaction: emoji }).then(applyCall).catch(() => {});
+  return postState({ reaction: emoji });
 }
 
 async function begin(video, request, via, { muted = false } = {}) {
@@ -966,13 +1076,19 @@ async function begin(video, request, via, { muted = false } = {}) {
 export const startCall = ({ to, video = false }) => begin(video, () => api('/calls', { method: 'POST', body: { to, video } }));
 
 /** Answer a ringing call. */
-export const joinCall = (id, { video = false } = {}) => begin(video, () => api(`/calls/${id}/join`, { method: 'POST', body: {} }));
+export const joinCall = (id, { video = false } = {}) => begin(video, () => api(`/calls/${id}/join`, {
+  method: 'POST',
+  body: { peerId: crypto.randomUUID().replace(/-/g, '') },
+}));
 
 /** A meeting with a link to share, before anyone else is in it. */
 export const startMeeting = ({ video = true } = {}) => begin(video, () => api('/calls', { method: 'POST', body: { to: [], video, meeting: true } }));
 
 /** A teammate opening a meeting link: straight in. */
-export const joinByCode = (code, { video = false, muted = true } = {}) => begin(video, () => api(`/calls/code/${encodeURIComponent(code)}/join`, { method: 'POST', body: {} }), undefined, { muted });
+export const joinByCode = (code, { video = false, muted = true } = {}) => begin(video, () => api(`/calls/code/${encodeURIComponent(code)}/join`, {
+  method: 'POST',
+  body: { peerId: crypto.randomUUID().replace(/-/g, '') },
+}), undefined, { muted });
 
 /** A guest who has just been let in (`admitted` is what the server sent them). */
 export const joinAsGuest = (admitted, via, { video = true, muted = false } = {}) => begin(video, async () => admitted, via, { muted });
