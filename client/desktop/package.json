@@ -1,6 +1,6 @@
 {
   "name": "nextspace-desktop",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "private": true,
   "description": "Nextspace native desktop client",
   "main": "main.cjs",
@@ -31,7 +31,9 @@
     "protocols": [
       {
         "name": "Nextspace link",
-        "schemes": ["nextspace"]
+        "schemes": [
+          "nextspace"
+        ]
       }
     ],
     "win": {
