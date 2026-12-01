@@ -39,6 +39,7 @@ const AudioContextClass = () => window.AudioContext || window.webkitAudioContext
 const RESUME_CALL_AUDIO = 'nextspace:resume-call-audio';
 const ALONE_STOP_MS = 15_000; // recording with nobody left: stop and save after this
 const SPEAKER_HOLD_MS = 900; // keep the highlight on someone through short pauses between words
+const SPEAKER_SWITCH_MS = 700; // do not churn SFU subscriptions when two people overlap briefly
 const REACTION_FLOAT_MS = 4200;
 const LAYOUT_KEY = 'nextspace:call-layout';
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
@@ -185,6 +186,8 @@ function useSpeaker(voices) {
     });
     let current = null;
     let heardAt = 0;
+    let candidate = null;
+    let candidateSince = 0;
     const timer = setInterval(() => {
       if (context.state === 'suspended') context.resume().catch(() => {});
       let loudest = null;
@@ -199,8 +202,18 @@ function useSpeaker(voices) {
       }
       const now = Date.now();
       if (loudest) {
-        current = loudest;
-        heardAt = now;
+        if (!current || loudest === current) {
+          current = loudest;
+          heardAt = now;
+          candidate = null;
+        } else if (candidate !== loudest) {
+          candidate = loudest;
+          candidateSince = now;
+        } else if (now - candidateSince >= SPEAKER_SWITCH_MS) {
+          current = loudest;
+          heardAt = now;
+          candidate = null;
+        }
       } else if (now - heardAt > SPEAKER_HOLD_MS) current = null;
       setSpeaker(current);
     }, 250);
@@ -1278,6 +1291,7 @@ export default function CallRoom({ state }) {
   const [chatToast, setChatToast] = useState(null);
   const recorder = useRef(null); // { rec, upload } while recording
   const room = useRef(null);
+  const [visibleVideoIds, setVisibleVideoIds] = useState(null);
   const miniWindow = useRef(null);
   const miniDrag = useRef(null);
   const [miniPosition, setMiniPosition] = useState(null);
@@ -1297,6 +1311,46 @@ export default function CallRoom({ state }) {
   useOutside(menus, Boolean(menu), () => setMenu(null));
 
   useEffect(() => setReadyOpen(true), [call.id]);
+
+  useEffect(() => {
+    const root = room.current;
+    if (!root || minimized || miniHidden || nativePictureInPicture || !window.IntersectionObserver) {
+      setVisibleVideoIds(null);
+      return undefined;
+    }
+    const visibility = new Map();
+    let frame = 0;
+    const publish = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const next = [...new Set([...visibility.entries()]
+          .filter(([, visible]) => visible)
+          .map(([element]) => element.dataset.tileKey)
+          .filter(Boolean))].sort();
+        setVisibleVideoIds((current) => (Array.isArray(current)
+          && current.length === next.length && current.every((id, index) => id === next[index]) ? current : next));
+      });
+    };
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => visibility.set(entry.target, entry.isIntersecting && entry.intersectionRatio >= 0.05));
+      publish();
+    }, { threshold: [0, 0.05, 0.5] });
+    const observed = new Set();
+    const scan = () => root.querySelectorAll('[data-tile-key]').forEach((element) => {
+      if (observed.has(element)) return;
+      observed.add(element);
+      visibility.set(element, false);
+      observer.observe(element);
+    });
+    scan();
+    const mutations = new MutationObserver(scan);
+    mutations.observe(root, { childList: true, subtree: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      mutations.disconnect();
+      observer.disconnect();
+    };
+  }, [call.id, minimized, miniHidden, nativePictureInPicture]);
 
   // Chat counts as read while it's open.
   useEffect(() => {
@@ -1547,10 +1601,11 @@ export default function CallRoom({ state }) {
     setSfuVideoPriority([remotePresenter?.id, speaker, pinned, lastSpoke.current], {
       presenting: presentationActive,
       compact: minimized || miniHidden || nativePictureInPicture,
+      visibleIds: visibleVideoIds,
     });
   }, [
     speaker, pinned, call.id, remotePresenter?.id, presentationActive,
-    minimized, miniHidden, nativePictureInPicture,
+    minimized, miniHidden, nativePictureInPicture, visibleVideoIds,
   ]);
   const title = call.title
     ? call.title

@@ -233,6 +233,8 @@ function Overview({ overview, onReload, onNavigate }) {
 
       <SecurityCard />
 
+      <CallQualityCard />
+
       <section className="card">
         <h2 className="card-title">Mail per alias</h2>
         {aliases.length === 0 && <p className="muted">No aliases yet. Add one in the Aliases tab.</p>}
@@ -255,6 +257,64 @@ function Overview({ overview, onReload, onNavigate }) {
         </div>
       </section>
     </>
+  );
+}
+
+function CallQualityCard() {
+  const [quality, setQuality] = useState(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    const load = () => api('/admin/call-quality')
+      .then((data) => {
+        if (!active) return;
+        setQuality(data);
+        setError('');
+      })
+      .catch((err) => {
+        if (active) setError(err.message);
+      });
+    load();
+    const timer = setInterval(load, 30000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, []);
+
+  if (!quality && !error) return null;
+  const summary = quality?.summary;
+  const poor = summary?.quality?.poor || 0;
+  const poorPercent = summary?.samples ? Math.round((poor / summary.samples) * 100) : 0;
+  const metrics = summary ? [
+    { label: 'Calls sampled', value: summary.calls, color: 'var(--violet)' },
+    { label: 'Poor samples', value: `${poorPercent}%`, color: poorPercent > 10 ? 'var(--red)' : 'var(--green)' },
+    { label: 'Average latency', value: `${summary.averages.rttMs} ms`, color: 'var(--teal)' },
+    { label: 'Average packet loss', value: `${summary.averages.packetLossPercent}%`, color: 'var(--orange)' },
+    { label: 'Average jitter', value: `${summary.averages.jitterMs} ms`, color: 'var(--pink)' },
+    { label: 'Reconnects', value: summary.reconnects, color: 'var(--brand)' },
+  ] : [];
+
+  return (
+    <section className="card">
+      <h2 className="card-title">Call quality</h2>
+      {error && <p className="muted">Call quality data is temporarily unavailable.</p>}
+      {summary?.samples === 0 && <p className="muted">No call samples yet. Data appears after someone has been in a call for about 30 seconds.</p>}
+      {summary?.samples > 0 && (
+        <>
+          <p className="muted small">Anonymous, coarse network health from the last 7 days. Samples are kept for 7 days.</p>
+          <div className="tiles">
+            {metrics.map((metric) => (
+              <div className="tile" key={metric.label} style={{ '--tile': metric.color }}>
+                <div className="tile-value">{metric.value}</div>
+                <div className="tile-label">{metric.label}</div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </section>
   );
 }
 

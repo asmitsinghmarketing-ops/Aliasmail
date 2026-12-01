@@ -16,6 +16,7 @@ import { liveSync } from '../live-sync.js';
 import { revokeToken } from '../google-auth.js';
 import { chatAccess, driveAccess, meetAccess } from '../google-drive.js';
 import { signInLockedUntil, unlockSignIn, unseal } from '../security.js';
+import { CALL_QUALITY_RETENTION_MS, summarizeCallQuality } from '../call-quality.js';
 
 const router = Router();
 router.use(requireAuth('admin'));
@@ -23,6 +24,18 @@ router.use(requireAuth('admin'));
 // Inbox mail belongs to the aliases it was delivered to; sent mail to the alias it came from.
 const ownersOf = (m, folder) => (folder === 'sent' ? db().aliases.filter((a) => a.address === m.from.address) : aliasesOf(m));
 const folderParam = (value) => (value === 'sent' ? 'sent' : 'inbox');
+
+router.get('/call-quality', (req, res) => {
+  const requestedDays = Math.max(1, Math.min(7, Number(req.query.days) || 7));
+  const since = Date.now() - Math.min(CALL_QUALITY_RETENTION_MS, requestedDays * 24 * 60 * 60_000);
+  const items = (db().callQuality || []).filter((item) => Number(item.at) >= since);
+  res.json({
+    retentionDays: 7,
+    since,
+    summary: summarizeCallQuality(items),
+    recent: items.slice(-200).reverse(),
+  });
+});
 
 const adminSummary = (m, folder = 'inbox') => ({
   id: m.uid,

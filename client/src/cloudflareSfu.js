@@ -214,6 +214,13 @@ export function cameraPolicyLimit(deviceLimit, { presenting = false, compact = f
   return limit;
 }
 
+export function senderVideoProfile(networkQuality, diagnostics = {}) {
+  const limitedByCpu = diagnostics.qualityLimitationReason === 'cpu';
+  if (networkQuality === 'poor' || limitedByCpu) return 'constrained';
+  if (networkQuality === 'fair' || diagnostics.qualityLimitationReason === 'bandwidth') return 'balanced';
+  return 'full';
+}
+
 // Bound each publication so larger rooms remain usable on ordinary connections and do not burn
 // through Cloudflare's egress allowance with twelve independent full-bitrate 720p feeds.
 // Speech gets network priority: when bandwidth runs short, video gives way before audio does.
@@ -280,12 +287,34 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
   let publishWork = Promise.resolve();
   let subscribeWork = Promise.resolve();
 
-  const fail = (err) => {
-    if (!closed) onError?.(err);
+  const fail = (role) => (err) => {
+    if (!closed) onError?.(err, role);
     throw err;
   };
 
   const makePeer = () => new RTCPeerConnection({ iceServers: servers, bundlePolicy: 'max-bundle' });
+
+  function watchConnection(value, role) {
+    const { pc } = value;
+    pc.onconnectionstatechange = () => {
+      value.connected = pc.connectionState === 'connected';
+      if (pc.connectionState !== 'disconnected') {
+        clearTimeout(value.disconnectTimer);
+        value.disconnectTimer = null;
+      }
+      if (!closed && pc.connectionState === 'failed') {
+        onError?.(new Error(`Cloudflare SFU ${role} connection failed`), role);
+      } else if (!closed && pc.connectionState === 'disconnected' && !value.disconnectTimer) {
+        value.disconnectTimer = setTimeout(() => {
+          value.disconnectTimer = null;
+          if (!closed && pc.connectionState === 'disconnected') {
+            onError?.(new Error(`Cloudflare SFU ${role} connection stayed disconnected`), role);
+          }
+        }, 5_000);
+      }
+      if (!closed) onState?.();
+    };
+  }
 
   async function createSession(role) {
     const result = await post('/sfu/session', { peerId, role });
@@ -299,12 +328,9 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
     const pc = makePeer();
     const transceivers = new Map();
     for (const name of available) transceivers.set(name, addSender(pc, name, local[name], syncStream));
-    const value = { pc, sessionId: null, transceivers, published: new Set(), connected: false };
+    const value = { pc, sessionId: null, transceivers, published: new Set(), connected: false, disconnectTimer: null };
     publisher = value;
-    pc.onconnectionstatechange = () => {
-      value.connected = pc.connectionState === 'connected';
-      if (!closed) onState?.();
-    };
+    watchConnection(value, 'publisher');
     await pc.setLocalDescription(await pc.createOffer());
     await waitForIce(pc);
     const sessionId = await createSession('publish');
@@ -359,23 +385,23 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
     if (subscriber) return subscriber;
     const pc = makePeer();
     const sessionId = await createSession('subscribe');
-    const value = { pc, sessionId, mids: new Map(), subscriptions: new Set(), connected: false };
+    const value = { pc, sessionId, mids: new Map(), subscriptions: new Set(), connected: false, disconnectTimer: null };
     subscriber = value;
     pc.ontrack = ({ track, transceiver }) => {
       const locator = value.mids.get(transceiver.mid);
       if (locator) onMedia?.(locator.peerId, locator.name, track, locator.sessionId);
     };
-    pc.onconnectionstatechange = () => {
-      value.connected = pc.connectionState === 'connected';
-      if (!closed) onState?.();
-    };
+    watchConnection(value, 'subscriber');
     return value;
   }
 
-  function selectedCameras(call, priorityIds, maxCameras = MAX_REMOTE_CAMERAS, cameraQuality = 'medium') {
+  function selectedCameras(call, priorityIds, maxCameras = MAX_REMOTE_CAMERAS, cameraQuality = 'medium', visibleIds = null) {
+    const visible = Array.isArray(visibleIds) ? new Set(visibleIds) : null;
+    const priority = new Set(priorityIds || []);
     const cameras = (call?.peers || []).filter((peer) => peer.id !== peerId
       && peer.media !== 'p2p' && peer.camera && peer.sfu?.sessionId
-      && (peer.sfu.tracks || []).includes('camera'));
+      && (peer.sfu.tracks || []).includes('camera')
+      && (!visible || visible.has(peer.id) || priority.has(peer.id)));
     const byId = new Map(cameras.map((peer) => [peer.id, peer]));
     const ordered = [...new Set([
       ...(priorityIds || []).map((id) => byId.get(id)).filter(Boolean),
@@ -426,7 +452,7 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
     }
   }
 
-  async function subscribe(call, priorityIds = [], maxCameras = MAX_REMOTE_CAMERAS, cameraQuality = 'medium') {
+  async function subscribe(call, priorityIds = [], maxCameras = MAX_REMOTE_CAMERAS, cameraQuality = 'medium', visibleIds = null) {
     if (closed) return;
     const wanted = [];
     for (const peer of call?.peers || []) {
@@ -438,7 +464,7 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
         wanted.push({ key: `${peer.sfu.sessionId}:screen`, peerId: peer.id, name: 'screen', sessionId: peer.sfu.sessionId });
       }
     }
-    wanted.push(...selectedCameras(call, priorityIds, maxCameras, cameraQuality));
+    wanted.push(...selectedCameras(call, priorityIds, maxCameras, cameraQuality, visibleIds));
     const desired = new Map(wanted.map((item) => [item.key, item]));
     let receiving = subscriber;
     if (!receiving && wanted.length) receiving = await ensureSubscriber();
@@ -564,17 +590,60 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
   return {
     start(local) {
       // `.catch(() => {})` first: one failed step must not make every later step fail at once.
-      publishWork = publishWork.catch(() => {}).then(() => publishInitial(local)).catch(fail);
+      publishWork = publishWork.catch(() => {}).then(() => publishInitial(local)).catch(fail('publisher'));
       return publishWork;
     },
     replace(name, mediaTrack) {
       if (!trackName(name)) return Promise.resolve();
-      publishWork = publishWork.catch(() => {}).then(() => addPublication(name, mediaTrack)).catch(fail);
+      publishWork = publishWork.catch(() => {}).then(() => addPublication(name, mediaTrack)).catch(fail('publisher'));
       return publishWork;
     },
-    sync(call, priorityIds = [], maxCameras = MAX_REMOTE_CAMERAS, cameraQuality = 'medium') {
-      subscribeWork = subscribeWork.catch(() => {}).then(() => subscribe(call, priorityIds, maxCameras, cameraQuality)).catch(fail);
+    sync(call, priorityIds = [], maxCameras = MAX_REMOTE_CAMERAS, cameraQuality = 'medium', visibleIds = null) {
+      subscribeWork = subscribeWork.catch(() => {}).then(() => subscribe(call, priorityIds, maxCameras, cameraQuality, visibleIds)).catch(fail('subscriber'));
       return subscribeWork;
+    },
+    restart(role) {
+      if (role === 'publisher') {
+        const previous = publisher;
+        publisher = null;
+        clearTimeout(previous?.disconnectTimer);
+        previous?.pc.close();
+        publishWork = Promise.resolve();
+        return;
+      }
+      const previous = subscriber;
+      subscriber = null;
+      clearTimeout(previous?.disconnectTimer);
+      for (const item of previous?.mids.values() || []) onMedia?.(item.peerId, item.name, null, item.sessionId);
+      previous?.pc.close();
+      subscribeWork = Promise.resolve();
+    },
+    tunePublisher(networkQuality, diagnostics) {
+      const sender = publisher?.transceivers.get('camera')?.sender;
+      if (!sender?.getParameters) return;
+      try {
+        const params = sender.getParameters();
+        if (!params.encodings?.length) return;
+        const profile = senderVideoProfile(networkQuality, diagnostics);
+        const targets = profile === 'constrained'
+          ? [{ active: false, maxFramerate: 15 }, { active: true, maxBitrate: 140_000, maxFramerate: 15 }, { active: true, maxBitrate: 60_000, maxFramerate: 12 }]
+          : profile === 'balanced'
+            ? [{ active: true, maxBitrate: 350_000, maxFramerate: 20 }, { active: true, maxBitrate: 160_000, maxFramerate: 18 }, { active: true, maxBitrate: 65_000, maxFramerate: 12 }]
+            : CAMERA_SIMULCAST_LAYERS.map(({ maxBitrate, maxFramerate }) => ({ active: true, maxBitrate, maxFramerate }));
+        let changed = false;
+        params.encodings.forEach((encoding, index) => {
+          const target = targets[index] || targets[targets.length - 1];
+          for (const [key, value] of Object.entries(target)) {
+            if (encoding[key] !== value) {
+              encoding[key] = value;
+              changed = true;
+            }
+          }
+        });
+        if (changed) sender.setParameters(params).catch(() => {});
+      } catch {
+        // Older WebViews expose sender parameters incompletely; their congestion controller remains active.
+      }
     },
     peerConnections() {
       return [publisher?.pc, subscriber?.pc].filter(Boolean);
@@ -587,6 +656,8 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
     },
     close() {
       closed = true;
+      clearTimeout(publisher?.disconnectTimer);
+      clearTimeout(subscriber?.disconnectTimer);
       publisher?.pc.close();
       subscriber?.pc.close();
       publisher = subscriber = null;
@@ -597,5 +668,5 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
 export const cloudflareSfuInternals = {
   waitForIce, waitForConnection, trackName, sendEncodings, setTrackHint, MAX_REMOTE_CAMERAS,
   mediaStatsDelta, hasVideoPressure, adaptiveCameraLimit, adaptiveCameraQuality, recommendedCameraLimit,
-  cameraPolicyLimit, selectSimulcastRid,
+  cameraPolicyLimit, senderVideoProfile, selectSimulcastRid,
 };

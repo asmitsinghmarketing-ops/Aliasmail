@@ -26,7 +26,7 @@ const SFU_REPAIR_WAITS_MS = [1_200, 4_000, 8_000, 15_000, 30_000];
 // stays on the SFU and keeps retrying.
 const SFU_RETRY_WITHOUT_RELAY_MS = 30_000;
 // Still not connected after this long: it's not going to work by itself, so say why.
-const STUCK_AFTER_MS = 20_000;
+const STUCK_AFTER_MS = 30_000;
 const ENDED_NOTICE_MS = 3_000;
 // Not connected to someone for this long: try again (and again, at this pace) until it works.
 const RECOVER_EVERY_MS = 12_000;
@@ -45,6 +45,11 @@ const DEVICE_VIDEO_LIMIT = recommendedCameraLimit({
   memory: browserNavigator.deviceMemory,
   saveData: browserNavigator.connection?.saveData,
 });
+const COARSE_BROWSER = /Firefox/i.test(browserNavigator.userAgent || '') ? 'firefox'
+  : /Safari/i.test(browserNavigator.userAgent || '') && !/Chrome|Chromium|CriOS|Edg/i.test(browserNavigator.userAgent || '') ? 'safari'
+    : /Chrome|Chromium|CriOS|Edg/i.test(browserNavigator.userAgent || '') ? 'chromium' : 'other';
+const COARSE_DEVICE = /iPad|Tablet/i.test(browserNavigator.userAgent || '') ? 'tablet'
+  : /Android|iPhone|iPod|Mobile/i.test(browserNavigator.userAgent || '') ? 'mobile' : 'desktop';
 
 const IDLE = {
   phase: 'idle', // idle | joining | in-call | ended
@@ -99,6 +104,8 @@ let screen = null;
 let stopLive = null;
 let checkIn = null;
 let networkSampler = null;
+let qualityTelemetryTimer = null;
+let qualityReconnects = 0;
 let endedTimer = null;
 let attempt = 0; // Bumped to abandon a call still being set up.
 let stateWork = Promise.resolve();
@@ -109,6 +116,7 @@ let sfu = null;
 let sfuMedia = new Map(); // peer id -> { audio, camera, screen }
 let sfuSources = new Map(); // peer id -> current publisher session id
 let sfuVideoPriority = [];
+let sfuVisibleVideoIds = null;
 let sfuVideoLimit = DEVICE_VIDEO_LIMIT;
 let sfuVideoPolicyLimit = DEVICE_VIDEO_LIMIT;
 let sfuVideoPaused = typeof document !== 'undefined' && document.visibilityState === 'hidden';
@@ -122,6 +130,7 @@ let sfuNetwork = new WeakMap();
 let sfuRetryCount = 0;
 let sfuRetryTimer = null;
 let sfuStableTimer = null;
+let sfuNoticeTimer = null;
 
 const tracks = { audio: () => mic, camera: () => camera, screen: () => screen };
 
@@ -165,18 +174,23 @@ const effectiveSfuVideoLimit = () => cameraPolicyLimit(
   { hidden: sfuVideoPaused },
 );
 
-export function setSfuVideoPriority(peerIds = [], { presenting = false, compact = false } = {}) {
+export function setSfuVideoPriority(peerIds = [], { presenting = false, compact = false, visibleIds = null } = {}) {
   sfuVideoPriority = [...new Set(peerIds.filter((id) => typeof id === 'string' && id && id !== state.me))];
+  sfuVisibleVideoIds = Array.isArray(visibleIds)
+    ? [...new Set(visibleIds.filter((id) => typeof id === 'string' && id && id !== state.me))]
+    : null;
   sfuVideoPolicyLimit = cameraPolicyLimit(DEVICE_VIDEO_LIMIT, { presenting, compact });
   const videoReceiveLimit = effectiveSfuVideoLimit();
   if (state.phase === 'in-call' && sfu && state.call) {
-    sfu.sync(state.call, sfuVideoPriority, videoReceiveLimit, sfuCameraQuality).catch(() => {});
+    sfu.sync(state.call, sfuVideoPriority, videoReceiveLimit, sfuCameraQuality, sfuVisibleVideoIds).catch(() => {});
   }
   if (state.phase === 'in-call' && state.videoReceiveLimit !== videoReceiveLimit) set({ videoReceiveLimit });
 }
 
-function reportSfuError(err) {
+function reportSfuError(err, role = 'subscriber') {
   if (state.phase !== 'in-call') return;
+  if (sfuRetryTimer) return;
+  qualityReconnects += 1;
   clearTimeout(sfuStableTimer);
   sfuStableTimer = null;
   // A short network handoff or failed renegotiation should repair the SFU endpoint first. Only a
@@ -187,20 +201,27 @@ function reportSfuError(err) {
   if ((repairing || !relayAvailable) && navigator.onLine !== false) {
     const wait = repairing ? SFU_REPAIR_WAITS_MS[sfuRetryCount] : SFU_RETRY_WITHOUT_RELAY_MS;
     sfuRetryCount += 1;
-    set({ notice: 'Reconnecting media…' });
-    sfu?.close();
-    sfu = null;
-    sfuMedia = new Map();
-    clearTimeout(sfuRetryTimer);
+    clearTimeout(sfuNoticeTimer);
+    sfuNoticeTimer = setTimeout(() => {
+      sfuNoticeTimer = null;
+      const mediaConnections = sfu?.mediaConnections() || [];
+      const healthy = mediaConnections.length > 0 && mediaConnections.every(({ pc }) => pc.connectionState === 'connected');
+      if (state.phase === 'in-call' && !healthy) set({ notice: 'Reconnecting media…' });
+    }, 2_000);
     sfuRetryTimer = setTimeout(() => {
       sfuRetryTimer = null;
       if (state.phase !== 'in-call' || !usesSfu()) return;
       ensureSfu();
-      sfu?.sync(state.call, sfuVideoPriority, effectiveSfuVideoLimit(), sfuCameraQuality).catch(() => {});
+      const endpoint = sfu;
+      endpoint?.restart(role);
+      if (role === 'publisher') endpoint?.start({ audio: mic, camera, screen }).catch(() => {});
+      else endpoint?.sync(state.call, sfuVideoPriority, effectiveSfuVideoLimit(), sfuCameraQuality, sfuVisibleVideoIds).catch(() => {});
     }, wait);
     return;
   }
   if (navigator.onLine === false) {
+    clearTimeout(sfuNoticeTimer);
+    sfuNoticeTimer = null;
     sfu?.close();
     sfu = null;
     set({ notice: OFFLINE_NOTICE });
@@ -208,6 +229,11 @@ function reportSfuError(err) {
   }
   if (sfuProblemShown) return;
   sfuProblemShown = true;
+  clearTimeout(sfuNoticeTimer);
+  sfuNoticeTimer = null;
+  sfu?.close();
+  sfu = null;
+  sfuMedia = new Map();
   set({ notice: 'Cloudflare media couldn’t connect on this device, so it is switching to the call relay.' });
   transport?.post('/media/fallback', { peerId: state.me, reason: String(err?.message || '').slice(0, 160) })
     .then((result) => applyCall(result.call || result, result.iceServers))
@@ -223,15 +249,20 @@ function ensureSfu() {
     onCall: applyCall,
     onMedia: receiveSfuTrack,
     onState: () => {
-      const connected = sfu?.peerConnections().some((pc) => pc.connectionState === 'connected');
-      if (state.notice === 'Reconnecting media…' && connected) set({ notice: '' });
-      if (connected && sfuRetryCount && !sfuStableTimer) {
+      const mediaConnections = sfu?.mediaConnections() || [];
+      const healthy = mediaConnections.length > 0 && mediaConnections.every(({ pc }) => pc.connectionState === 'connected');
+      if (healthy) {
+        clearTimeout(sfuNoticeTimer);
+        sfuNoticeTimer = null;
+        if (state.notice === 'Reconnecting media…') set({ notice: '' });
+      }
+      if (healthy && sfuRetryCount && !sfuStableTimer) {
         const repaired = sfu;
         sfuStableTimer = setTimeout(() => {
           sfuStableTimer = null;
-          if (sfu === repaired && repaired.peerConnections().some((pc) => pc.connectionState === 'connected')) sfuRetryCount = 0;
+          if (sfu === repaired && repaired.mediaConnections().every(({ pc }) => pc.connectionState === 'connected')) sfuRetryCount = 0;
         }, SFU_STABLE_MS);
-      } else if (!connected && sfuStableTimer) {
+      } else if (!healthy && sfuStableTimer) {
         clearTimeout(sfuStableTimer);
         sfuStableTimer = null;
       }
@@ -483,6 +514,8 @@ async function rejoin() {
   sfuRetryTimer = null;
   clearTimeout(sfuStableTimer);
   sfuStableTimer = null;
+  clearTimeout(sfuNoticeTimer);
+  sfuNoticeTimer = null;
   sfuNetwork = new WeakMap();
   if (joined.iceServers) iceServers = joined.iceServers;
   set({ me: joined.peerId, notice: '' });
@@ -689,6 +722,38 @@ function recordSfuUsage(holders, samples) {
   });
 }
 
+async function reportQualityTelemetry() {
+  const diagnostics = state.mediaDiagnostics;
+  if (state.phase !== 'in-call' || !transport || !diagnostics) return;
+  const reconnects = qualityReconnects;
+  const limitation = diagnostics.qualityLimitationReason;
+  try {
+    await transport.post('/quality', {
+      peerId: state.me,
+      sample: {
+        transport: localUsesSfu() ? 'cloudflare-sfu' : 'p2p',
+        quality: diagnostics.networkQuality || state.networkQuality,
+        route: diagnostics.route,
+        protocol: diagnostics.protocol,
+        browser: COARSE_BROWSER,
+        device: COARSE_DEVICE,
+        senderLimit: ['cpu', 'bandwidth'].includes(limitation) ? limitation : limitation ? 'other' : 'none',
+        cameraLayer: diagnostics.cameraLayerQuality || 'unknown',
+        rttMs: diagnostics.rttMs,
+        packetLossPercent: diagnostics.packetLossPercent,
+        jitterMs: diagnostics.jitterMs,
+        freezeDurationMs: diagnostics.videoFreezeDurationMs,
+        videoDropPercent: diagnostics.videoDropPercent,
+        videoReceiveLimit: diagnostics.videoReceiveLimit,
+        reconnects,
+      },
+    });
+    qualityReconnects = Math.max(0, qualityReconnects - reconnects);
+  } catch {
+    // Quality reporting must never affect the call; the next interval can try again.
+  }
+}
+
 async function sampleNetwork() {
   if (state.phase !== 'in-call') return;
   if (localUsesSfu()) {
@@ -725,8 +790,9 @@ async function sampleNetwork() {
     }
     if (sfu && state.call
       && (effectiveVideoReceiveLimit !== previousVideoLimit || sfuCameraQuality !== previousCameraQuality)) {
-      sfu.sync(state.call, sfuVideoPriority, effectiveVideoReceiveLimit, sfuCameraQuality).catch(() => {});
+      sfu.sync(state.call, sfuVideoPriority, effectiveVideoReceiveLimit, sfuCameraQuality, sfuVisibleVideoIds).catch(() => {});
     }
+    sfu?.tunePublisher(networkQuality, baseDiagnostics);
     await Promise.all([...connections.values()].map((connection) => sampleConnection(connection).catch(() => null)));
     tuneSenders();
     publishPeers();
@@ -932,9 +998,11 @@ function publishPeers() {
     const relayAvailable = iceServers.some(({ urls }) => (Array.isArray(urls) ? urls : [urls])
       .some((url) => /^turns?:/i.test(String(url || ''))));
     const stuckNotice = relayAvailable
-      ? `Can’t establish a media path to ${stuckNames.join(', ')}, even with the call relay configured. The call is retrying; try another network if this continues.`
-      : `Can’t connect to ${stuckNames.join(', ')}. Try another network or configure a TURN call relay.`;
-    set({ peers, ...(bridgeRecovered && { notice: '' }), ...(stuckNames.length && { notice: stuckNotice }) });
+      ? `The connection to ${stuckNames.join(', ')} is taking longer than usual. The call is still retrying in the background.`
+      : `Can’t connect to ${stuckNames.join(', ')} yet. Try another network if this continues.`;
+    const pathRecovered = !peers.some((peer) => peer.stuck)
+      && /^(The connection to|Can’t connect to)/.test(state.notice || '');
+    set({ peers, ...((bridgeRecovered || pathRecovered) && { notice: '' }), ...(stuckNames.length && { notice: stuckNotice }) });
     return;
   }
   const stuckNames = [];
@@ -962,11 +1030,13 @@ function publishPeers() {
   const relayAvailable = iceServers.some(({ urls }) => (Array.isArray(urls) ? urls : [urls])
     .some((url) => /^turns?:/i.test(String(url || ''))));
   const stuckNotice = relayAvailable
-    ? `Can’t establish a media path to ${stuckNames.join(', ')}, even with the call relay available. The call is retrying. A firewall, VPN, or unstable network may be interrupting WebRTC; try another network if this continues.`
-    : `Can’t connect to ${stuckNames.join(', ')}. A network (often office Wi-Fi, a mobile hotspot or a VPN) is blocking a direct connection. Try another network, or ask your administrator to set up a call relay (TURN).`;
+    ? `The connection to ${stuckNames.join(', ')} is taking longer than usual. The call is still retrying in the background.`
+    : `Can’t connect to ${stuckNames.join(', ')} yet. Try another network if this continues.`;
+  const pathRecovered = !peers.some((peer) => peer.stuck)
+    && /^(The connection to|Can’t connect to)/.test(state.notice || '');
   set({
     peers,
-    ...(backupRecovered && { notice: '' }),
+    ...((backupRecovered || pathRecovered) && { notice: '' }),
     ...(stuckNames.length && { notice: stuckNotice }),
   });
 }
@@ -1002,7 +1072,7 @@ function catchUp() {
   transport?.refresh?.().then(applyCall).catch(() => {});
   if (localUsesSfu() && !sfu) {
     ensureSfu();
-    sfu?.sync(state.call, sfuVideoPriority, effectiveSfuVideoLimit(), sfuCameraQuality).catch(() => {});
+    sfu?.sync(state.call, sfuVideoPriority, effectiveSfuVideoLimit(), sfuCameraQuality, sfuVisibleVideoIds).catch(() => {});
   }
   for (const connection of connections.values()) {
     if (!['connected', 'new'].includes(connection.pc.connectionState)) recover(connection);
@@ -1043,6 +1113,9 @@ function tearDown() {
   checkIn = null;
   clearInterval(networkSampler);
   networkSampler = null;
+  clearInterval(qualityTelemetryTimer);
+  qualityTelemetryTimer = null;
+  qualityReconnects = 0;
   stopLive?.();
   stopLive = null;
   [...connections.keys()].forEach(disconnect);
@@ -1052,6 +1125,7 @@ function tearDown() {
   sfuMedia = new Map();
   sfuSources = new Map();
   sfuVideoPriority = [];
+  sfuVisibleVideoIds = null;
   sfuVideoLimit = DEVICE_VIDEO_LIMIT;
   sfuVideoPolicyLimit = DEVICE_VIDEO_LIMIT;
   sfuVideoPaused = typeof document !== 'undefined' && document.visibilityState === 'hidden';
@@ -1066,6 +1140,8 @@ function tearDown() {
   sfuRetryTimer = null;
   clearTimeout(sfuStableTimer);
   sfuStableTimer = null;
+  clearTimeout(sfuNoticeTimer);
+  sfuNoticeTimer = null;
   sfuNetwork = new WeakMap();
   stopDevices();
   transport = null;
@@ -1112,7 +1188,7 @@ function applyCall(call, servers) {
     }
     if (localSfu) {
       ensureSfu();
-      sfu?.sync(call, sfuVideoPriority, effectiveSfuVideoLimit(), sfuCameraQuality).catch(() => {});
+      sfu?.sync(call, sfuVideoPriority, effectiveSfuVideoLimit(), sfuCameraQuality, sfuVisibleVideoIds).catch(() => {});
     } else if (sfu) {
       sfu.close();
       sfu = null;
@@ -1182,6 +1258,7 @@ function enter({ call, peerId, iceServers: servers }, notice, via, { muted = fal
   listenForControl();
   checkIn = setInterval(checkInNow, CHECK_IN_MS);
   networkSampler = setInterval(sampleNetwork, NETWORK_SAMPLE_MS);
+  qualityTelemetryTimer = setInterval(reportQualityTelemetry, 30_000);
   applyCall(call);
   sendState();
   keepAwake();
@@ -1671,7 +1748,7 @@ document.addEventListener('visibilitychange', () => {
     sfuVideoPaused = paused;
     const videoReceiveLimit = effectiveSfuVideoLimit();
     if (state.phase === 'in-call' && localUsesSfu() && sfu && state.call) {
-      sfu.sync(state.call, sfuVideoPriority, videoReceiveLimit, sfuCameraQuality).catch(() => {});
+      sfu.sync(state.call, sfuVideoPriority, videoReceiveLimit, sfuCameraQuality, sfuVisibleVideoIds).catch(() => {});
     }
     if (state.phase === 'in-call') set({ videoReceiveLimit });
   }

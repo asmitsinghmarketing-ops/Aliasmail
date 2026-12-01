@@ -19,7 +19,8 @@ import { callEvents } from '../mail-events.js';
 import { createNotification } from '../notifications.js';
 import { notify } from '../push.js';
 import { clientIp, limiter, randomToken, sha256 } from '../security.js';
-import { db } from '../store.js';
+import { db, save } from '../store.js';
+import { recordCallQuality } from '../call-quality.js';
 
 const router = Router();
 router.use(requireAuth());
@@ -188,6 +189,19 @@ function addPeer(call, address, id = crypto.randomUUID()) {
     sfu: { sessions: new Map(), publisher: null },
   });
   return id;
+}
+
+function qualityHandler(findPeer) {
+  return (req, res) => {
+    const { call, peer } = findPeer(req);
+    const now = Date.now();
+    // A compromised or buggy client cannot turn diagnostics into an unbounded write stream.
+    if (peer.qualityAt && now - peer.qualityAt < 10_000) return res.status(204).end();
+    peer.qualityAt = now;
+    recordCallQuality(db(), call.id, req.body?.sample, now);
+    save();
+    return res.status(204).end();
+  };
 }
 
 function people(value, me, { allowNone = false } = {}) {
@@ -776,6 +790,8 @@ router.post('/:id/chat/history', (req, res) => {
   res.json({ items: call.chat || [] });
 });
 
+router.post('/:id/quality', qualityHandler(peerFor));
+
 router.post('/:id/signal', (req, res) => {
   const { call, peerId } = peerFor(req);
   relay(call, peerId, req.body);
@@ -909,6 +925,8 @@ guestRouter.post('/:code/chat/history', (req, res) => {
   const { call } = guestPeer(req);
   res.json({ items: call.chat || [] });
 });
+
+guestRouter.post('/:code/quality', qualityHandler(guestPeer));
 
 guestRouter.post('/:code/signal', (req, res) => {
   const { call, peerId } = guestPeer(req);

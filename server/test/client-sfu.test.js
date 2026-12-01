@@ -13,9 +13,16 @@ class PeerConnection {
   }
 
   addTransceiver(track, options) {
+    const sender = {
+      track,
+      parameters: { encodings: (options.sendEncodings || [{}]).map((encoding) => ({ ...encoding })) },
+      replaceTrack: async (next) => { sender.track = next; },
+      getParameters: () => sender.parameters,
+      setParameters: async (parameters) => { sender.parameters = parameters; },
+    };
     const transceiver = {
       mid: String(this.transceivers.length),
-      sender: { track, replaceTrack: async (next) => { transceiver.sender.track = next; } },
+      sender,
       options,
     };
     this.transceivers.push(transceiver);
@@ -57,11 +64,13 @@ test('the browser SFU publishes, adds screen media, subscribes, and renegotiates
   try {
     const calls = [];
     const media = [];
+    const errors = [];
     const sfu = createCloudflareSfu({
       post,
       peerId: 'me',
       onCall: (call) => calls.push(call),
       onMedia: (...args) => media.push(args),
+      onError: (...args) => errors.push(args),
     });
     await sfu.start({ audio: { kind: 'audio' }, camera: { kind: 'video' }, screen: null });
     await sfu.replace('screen', { kind: 'video' });
@@ -78,6 +87,16 @@ test('the browser SFU publishes, adds screen media, subscribes, and renegotiates
     subscriber.ontrack({ track: { kind: 'audio' }, transceiver: { mid: '0' } });
     assert.deepEqual(media[0].slice(0, 2), ['other', 'audio']);
     assert.equal(media[0][3], 'remote-publisher');
+    subscriber.connectionState = 'failed';
+    subscriber.onconnectionstatechange();
+    assert.equal(errors[0][1], 'subscriber');
+    sfu.tunePublisher('poor', {});
+    assert.equal(PeerConnection.instances[0].transceivers[1].sender.parameters.encodings[0].active, false);
+    assert.deepEqual(sfu.mediaConnections().map(({ role }) => role), ['publisher', 'subscriber']);
+    sfu.restart('subscriber');
+    assert.deepEqual(sfu.mediaConnections().map(({ role }) => role), ['publisher']);
+    sfu.restart('publisher');
+    assert.deepEqual(sfu.mediaConnections(), []);
     sfu.close();
   } finally {
     globalThis.RTCPeerConnection = previous;
@@ -200,6 +219,10 @@ test('lower and zero camera limits retain every audio subscription and active sc
     assert.equal(close.body.tracks.length, 2);
     assert.equal(close.method, 'PUT');
 
+    await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, [], 8, 'low', ['adaptive-3']);
+    const visibleUpdate = requests.filter(({ path }) => path.endsWith('/tracks/update')).at(-1);
+    assert.ok(visibleUpdate.body.tracks.some(({ sessionId }) => sessionId === 'adaptive-publisher-3'));
+
     await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, [], 0, 'low');
     const closedMids = requests
       .filter(({ path }) => path.endsWith('/tracks/close'))
@@ -209,7 +232,7 @@ test('lower and zero camera limits retain every audio subscription and active sc
       allocated.get('adaptive-publisher-0:screen'),
     ];
     assert.ok(protectedMids.every((protectedMid) => protectedMid && !closedMids.includes(protectedMid)));
-    assert.equal(requests.filter(({ path }) => path.endsWith('/tracks/close')).at(-1).body.tracks.length, 2);
+    assert.equal(requests.filter(({ path }) => path.endsWith('/tracks/close')).at(-1).body.tracks.length, 1);
   } finally {
     sfu.close();
     globalThis.RTCPeerConnection = previous;
@@ -464,4 +487,14 @@ test('camera policy preserves capacity for presentation, compact, and hidden vie
   assert.equal(choose(9, { presenting: true }), 3);
   assert.equal(choose(6, { compact: true }), 1);
   assert.equal(choose(9, { presenting: true, hidden: true }), 0);
+});
+
+test('publisher video profiles shed the expensive layer under CPU or bandwidth pressure', () => {
+  const choose = cloudflareSfuInternals.senderVideoProfile;
+
+  assert.equal(choose('good', {}), 'full');
+  assert.equal(choose('fair', {}), 'balanced');
+  assert.equal(choose('good', { qualityLimitationReason: 'bandwidth' }), 'balanced');
+  assert.equal(choose('good', { qualityLimitationReason: 'cpu' }), 'constrained');
+  assert.equal(choose('poor', {}), 'constrained');
 });
