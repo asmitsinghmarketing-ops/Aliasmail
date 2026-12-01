@@ -145,18 +145,23 @@ test('large rooms keep every audio track and only nine prioritized camera subscr
   }
 });
 
-test('lower camera subscription limits retain every audio subscription', async () => {
+test('lower and zero camera limits retain every audio subscription and active screen share', async () => {
   const previous = globalThis.RTCPeerConnection;
   globalThis.RTCPeerConnection = PeerConnection;
   PeerConnection.instances = [];
   const requests = [];
+  const allocated = new Map();
   let mid = 0;
   const post = async (path, body, method = 'POST') => {
     requests.push({ path, body, method });
     if (path === '/sfu/session') return { sessionId: 'subscriber-adaptive' };
     if (path.endsWith('/tracks') && method === 'POST') {
       return {
-        tracks: body.tracks.map(() => ({ mid: String(mid++) })),
+        tracks: body.tracks.map((track) => {
+          const value = String(mid++);
+          allocated.set(`${track.sessionId}:${track.trackName}`, value);
+          return { mid: value };
+        }),
         sessionDescription: { type: 'offer', sdp: 'sfu-offer' },
       };
     }
@@ -168,26 +173,99 @@ test('lower camera subscription limits retain every audio subscription', async (
   const peers = Array.from({ length: 8 }, (_, index) => ({
     id: `adaptive-${index}`,
     camera: true,
-    sfu: { sessionId: `adaptive-publisher-${index}`, tracks: ['audio', 'camera'] },
+    sharing: index === 0,
+    sfu: {
+      sessionId: `adaptive-publisher-${index}`,
+      tracks: ['audio', 'camera', ...(index === 0 ? ['screen'] : [])],
+      rids: { camera: ['f', 'h', 'q'] },
+    },
   }));
   const sfu = createCloudflareSfu({ post, peerId: 'me' });
 
   try {
-    await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, ['adaptive-7'], 4);
+    await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, ['adaptive-7'], 4, 'adaptive');
     const first = requests.find(({ path }) => path.endsWith('/tracks') && !path.includes('/renegotiate'));
     assert.equal(first.body.tracks.filter(({ trackName }) => trackName === 'audio').length, 8);
     assert.equal(first.body.tracks.filter(({ trackName }) => trackName === 'camera').length, 4);
+    assert.equal(first.body.tracks.filter(({ trackName }) => trackName === 'screen').length, 1);
+    const priority = first.body.tracks.find(({ sessionId, trackName }) => sessionId === 'adaptive-publisher-7' && trackName === 'camera');
+    const gallery = first.body.tracks.find(({ sessionId, trackName }) => sessionId === 'adaptive-publisher-0' && trackName === 'camera');
+    assert.equal(priority.simulcast.preferredRid, 'f');
+    assert.equal(gallery.simulcast.preferredRid, 'h');
 
-    await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, ['adaptive-6'], 2);
+    await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, ['adaptive-6'], 2, 'low');
+    const updates = requests.filter(({ path }) => path.endsWith('/tracks/update'));
+    assert.ok(updates.some(({ body }) => body.tracks.some(({ simulcast }) => simulcast?.preferredRid === 'q')));
     const close = requests.find(({ path }) => path.endsWith('/tracks/close'));
     assert.equal(close.body.tracks.length, 2);
     assert.equal(close.method, 'PUT');
+
+    await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, [], 0, 'low');
+    const closedMids = requests
+      .filter(({ path }) => path.endsWith('/tracks/close'))
+      .flatMap(({ body }) => body.tracks.map(({ mid: closedMid }) => closedMid));
+    const protectedMids = [
+      ...peers.map((peer) => allocated.get(`${peer.sfu.sessionId}:audio`)),
+      allocated.get('adaptive-publisher-0:screen'),
+    ];
+    assert.ok(protectedMids.every((protectedMid) => protectedMid && !closedMids.includes(protectedMid)));
+    assert.equal(requests.filter(({ path }) => path.endsWith('/tracks/close')).at(-1).body.tracks.length, 2);
   } finally {
     sfu.close();
     globalThis.RTCPeerConnection = previous;
   }
 });
 
+
+test('ten-user gallery gives every participant nine audio and adaptive camera subscriptions', async () => {
+  const previous = globalThis.RTCPeerConnection;
+  globalThis.RTCPeerConnection = PeerConnection;
+  PeerConnection.instances = [];
+  const requests = [];
+  let session = 0;
+  let mid = 0;
+  const post = async (path, body, method = 'POST') => {
+    if (path === '/sfu/session') return { sessionId: `ten-user-subscriber-${session++}` };
+    requests.push({ path, body, method });
+    if (path.endsWith('/tracks') && method === 'POST') {
+      return {
+        tracks: body.tracks.map(() => ({ mid: String(mid++) })),
+        sessionDescription: { type: 'offer', sdp: 'sfu-offer' },
+      };
+    }
+    if (path.endsWith('/renegotiate')) return { ok: true };
+    throw new Error(`Unexpected request ${path}`);
+  };
+  const peers = Array.from({ length: 10 }, (_, index) => ({
+    id: `person-${index}`,
+    camera: true,
+    sfu: {
+      sessionId: `ten-user-publisher-${index}`,
+      tracks: ['audio', 'camera'],
+      rids: { camera: ['f', 'h', 'q'] },
+    },
+  }));
+  const clients = peers.map((peer) => createCloudflareSfu({ post, peerId: peer.id }));
+
+  try {
+    await Promise.all(clients.map((client, index) => client.sync(
+      { peers }, [1, 2, 3].map((offset) => peers[(index + offset) % peers.length].id), 9, 'adaptive',
+    )));
+    const subscriptions = requests.filter(({ path }) => path.endsWith('/tracks'));
+    assert.equal(subscriptions.length, 10);
+    subscriptions.forEach(({ body }) => {
+      const audio = body.tracks.filter(({ trackName }) => trackName === 'audio');
+      const camera = body.tracks.filter(({ trackName }) => trackName === 'camera');
+      assert.equal(audio.length, 9);
+      assert.equal(camera.length, 9);
+      assert.equal(camera.filter(({ simulcast }) => simulcast?.preferredRid === 'f').length, 2);
+      assert.equal(camera.filter(({ simulcast }) => simulcast?.preferredRid === 'h').length, 7);
+    });
+  } finally {
+    clients.forEach((client) => client.close());
+    globalThis.RTCPeerConnection = previous;
+  }
+});
 
 test('closing an SFU abandons a publishing request that finishes late', async () => {
   const previous = globalThis.RTCPeerConnection;
@@ -226,8 +304,16 @@ test('SFU helper only accepts known publication names', () => {
   assert.equal(cloudflareSfuInternals.trackName('screen'), 'screen');
   assert.equal(cloudflareSfuInternals.trackName('../secret'), null);
   assert.equal(cloudflareSfuInternals.sendEncodings('audio')[0].maxBitrate, 48_000);
-  assert.equal(cloudflareSfuInternals.sendEncodings('camera')[0].maxBitrate, 550_000);
+  assert.deepEqual(cloudflareSfuInternals.sendEncodings('camera'), [
+    { rid: 'f', scaleResolutionDownBy: 1, maxBitrate: 850_000, maxFramerate: 24, priority: 'low', networkPriority: 'low' },
+    { rid: 'h', scaleResolutionDownBy: 2, maxBitrate: 320_000, maxFramerate: 20, priority: 'low', networkPriority: 'low' },
+    { rid: 'q', scaleResolutionDownBy: 4, maxBitrate: 120_000, maxFramerate: 15, priority: 'very-low', networkPriority: 'low' },
+  ]);
   assert.equal(cloudflareSfuInternals.sendEncodings('screen')[0].maxBitrate, 1_500_000);
+  assert.equal(cloudflareSfuInternals.selectSimulcastRid(['f', 'h', 'q'], true, 'adaptive'), 'f');
+  assert.equal(cloudflareSfuInternals.selectSimulcastRid(['f', 'h', 'q'], false, 'adaptive'), 'h');
+  assert.equal(cloudflareSfuInternals.selectSimulcastRid(['f', 'h', 'q'], true, 'low'), 'q');
+  assert.equal(cloudflareSfuInternals.selectSimulcastRid(['f'], true, 'adaptive'), null);
 });
 
 test('media usage deltas separate audio and video and tolerate counter resets', () => {
@@ -323,8 +409,59 @@ test('adaptive camera limits downshift for poor conditions and recover slowly', 
 
   assert.equal(adaptiveCameraLimit(9, 'poor', healthy), 4);
   assert.equal(adaptiveCameraLimit(9, 'fair', healthy), 6);
-  assert.equal(adaptiveCameraLimit(9, 'good', pressure, 1), 9);
-  assert.equal(adaptiveCameraLimit(9, 'good', pressure, 2), 6);
+  assert.equal(adaptiveCameraLimit(9, 'good', pressure, 1), 8);
+  assert.equal(adaptiveCameraLimit(8, 'good', pressure, 2), 5);
   assert.equal(adaptiveCameraLimit(3, 'good', healthy, 0, 29_999), 3);
   assert.equal(adaptiveCameraLimit(3, 'good', healthy, 0, 30_000), 4);
+});
+
+test('simulcast camera quality waits for sustained recovery before increasing', () => {
+  const choose = cloudflareSfuInternals.adaptiveCameraQuality;
+  const healthy = {
+    videoFramesDecoded: 60, videoFramesDropped: 0, videoDropPercent: 0,
+    videoDecodeMsPerFrame: 4, videoFreezeCount: 0, videoFreezeDurationMs: 0,
+  };
+  const frozen = { ...healthy, videoFreezeCount: 1 };
+
+  assert.equal(choose('adaptive', 'good', frozen, 0), 'low');
+  assert.equal(choose('low', 'good', healthy, 1), 'low');
+  assert.equal(choose('low', 'good', healthy, 2), 'low');
+  assert.equal(choose('low', 'good', healthy, 3), 'low');
+  assert.equal(choose('low', 'good', healthy, 4), 'low');
+  assert.equal(choose('low', 'good', healthy, 5), 'adaptive');
+  assert.equal(choose('low', 'fair', healthy, 5), 'low');
+  assert.equal(choose('adaptive', 'poor', healthy, 0), 'low');
+});
+
+test('media tracks hint for smooth camera motion and sharp shared text', () => {
+  const camera = { contentHint: '' };
+  const screen = { contentHint: '' };
+  const audio = { contentHint: '' };
+
+  cloudflareSfuInternals.setTrackHint('camera', camera);
+  cloudflareSfuInternals.setTrackHint('screen', screen);
+  cloudflareSfuInternals.setTrackHint('audio', audio);
+
+  assert.equal(camera.contentHint, 'motion');
+  assert.equal(screen.contentHint, 'detail');
+  assert.equal(audio.contentHint, '');
+});
+
+test('camera budget accounts for device capacity and data saver', () => {
+  const choose = cloudflareSfuInternals.recommendedCameraLimit;
+
+  assert.equal(choose({ cores: 12, memory: 16 }), 9);
+  assert.equal(choose({ cores: 4, memory: 8 }), 6);
+  assert.equal(choose({ mobile: true, cores: 8, memory: 8 }), 4);
+  assert.equal(choose({ mobile: true, cores: 4, memory: 4 }), 3);
+  assert.equal(choose({ cores: 12, memory: 16, saveData: true }), 3);
+});
+
+test('camera policy preserves capacity for presentation, compact, and hidden views', () => {
+  const choose = cloudflareSfuInternals.cameraPolicyLimit;
+
+  assert.equal(choose(9), 9);
+  assert.equal(choose(9, { presenting: true }), 3);
+  assert.equal(choose(6, { compact: true }), 1);
+  assert.equal(choose(9, { presenting: true, hidden: true }), 0);
 });

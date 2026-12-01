@@ -50,6 +50,26 @@ const requireTracks = (result, expected, action) => {
   return outcomes;
 };
 
+const CAMERA_SIMULCAST_LAYERS = [
+  // 720p, 360p and 180p targets. These sit inside Meet's published per-tile ranges while
+  // leaving enough headroom for speech and retransmissions on an ordinary connection.
+  { rid: 'f', scaleResolutionDownBy: 1, maxBitrate: 850_000, maxFramerate: 24, priority: 'low', networkPriority: 'low' },
+  { rid: 'h', scaleResolutionDownBy: 2, maxBitrate: 320_000, maxFramerate: 20, priority: 'low', networkPriority: 'low' },
+  { rid: 'q', scaleResolutionDownBy: 4, maxBitrate: 120_000, maxFramerate: 15, priority: 'very-low', networkPriority: 'low' },
+];
+const SIMULCAST_RID_ORDER = CAMERA_SIMULCAST_LAYERS.map(({ rid }) => rid);
+
+export function selectSimulcastRid(availableRids, isPriority, quality = 'medium') {
+  const available = SIMULCAST_RID_ORDER.filter((rid) => availableRids?.includes(rid));
+  if (available.length < 2) return null;
+  const desired = quality === 'low' ? 'q'
+    : quality === 'adaptive' && isPriority ? 'f'
+      : 'h';
+  const desiredIndex = SIMULCAST_RID_ORDER.indexOf(desired);
+  return available.find((rid) => SIMULCAST_RID_ORDER.indexOf(rid) >= desiredIndex)
+    || available[available.length - 1];
+}
+
 export function mediaStatsDelta(reports, previous = new Map()) {
   const totals = new Map(previous);
   const delta = {
@@ -152,23 +172,60 @@ export function adaptiveCameraLimit(current, quality, diagnostics, stressSamples
   const limit = Math.max(3, Math.min(MAX_REMOTE_CAMERAS, Math.floor(current)));
   if (quality === 'poor') return Math.min(limit, 4);
   if (hasVideoPressure(diagnostics)) {
-    return stressSamples >= 2 || diagnostics.videoFreezeCount > 0 || diagnostics.videoFreezeDurationMs >= 1_000
-      ? Math.max(3, limit - 3)
-      : limit;
+    // First lower one background feed and put every camera on its low layer. Continued pressure
+    // removes three more feeds per sample. This reacts quickly without a jarring 9 -> 3 jump.
+    return Math.max(3, limit - (stressSamples >= 2
+      || diagnostics.videoFreezeCount > 0 || diagnostics.videoFreezeDurationMs >= 1_000 ? 3 : 1));
   }
   if (quality === 'fair') return Math.min(limit, 6);
   if (quality === 'good' && healthyForMs >= 30_000) return Math.min(MAX_REMOTE_CAMERAS, limit + 1);
   return limit;
 }
 
+/**
+ * Layer changes are cheaper than renegotiation, but switching back to a large layer immediately
+ * after one healthy sample can recreate the congestion that caused the downshift. Keep the low
+ * layer through a few consecutive healthy samples, then recover normally.
+ */
+export function adaptiveCameraQuality(current, networkQuality, diagnostics, healthySamples = 0) {
+  if (networkQuality === 'poor' || hasVideoPressure(diagnostics)) return 'low';
+  // Five samples is twenty seconds at the call sampler's cadence. Only a genuinely good path may
+  // move back up; a merely fair connection remains stable instead of bouncing between layers.
+  if (current === 'low' && (networkQuality !== 'good' || healthySamples < 5)) return 'low';
+  return networkQuality === 'good' ? 'adaptive' : 'medium';
+}
+
+/** Pick a safe decode budget before live WebRTC statistics are available. */
+export function recommendedCameraLimit({ mobile = false, cores, memory, saveData = false } = {}) {
+  const cpu = Number.isFinite(Number(cores)) ? Number(cores) : 8;
+  const ram = Number.isFinite(Number(memory)) ? Number(memory) : 8;
+  if (saveData) return 3;
+  if (mobile) return cpu <= 4 || ram <= 4 ? 3 : 4;
+  if (cpu <= 4 || ram <= 4) return 6;
+  return MAX_REMOTE_CAMERAS;
+}
+
+/** Keep audio and screen sharing live while reducing camera decode work for constrained views. */
+export function cameraPolicyLimit(deviceLimit, { presenting = false, compact = false, hidden = false } = {}) {
+  const limit = Math.max(1, Math.min(MAX_REMOTE_CAMERAS, Math.floor(deviceLimit || MAX_REMOTE_CAMERAS)));
+  if (hidden) return 0;
+  if (compact) return Math.min(limit, 1);
+  if (presenting) return Math.min(limit, 3);
+  return limit;
+}
+
 // Bound each publication so larger rooms remain usable on ordinary connections and do not burn
 // through Cloudflare's egress allowance with twelve independent full-bitrate 720p feeds.
 // Speech gets network priority: when bandwidth runs short, video gives way before audio does.
-const sendEncodings = (name) => [{
-  maxBitrate: name === 'audio' ? 48_000 : name === 'screen' ? 1_500_000 : 550_000,
-  ...(name !== 'audio' && { maxFramerate: name === 'screen' ? 20 : 24 }),
-  ...(name === 'audio' && { priority: 'high', networkPriority: 'high' }),
-}];
+const sendEncodings = (name) => {
+  if (name === 'camera') return CAMERA_SIMULCAST_LAYERS.map((layer) => ({ ...layer }));
+  return [{
+    maxBitrate: name === 'audio' ? 48_000 : 1_500_000,
+    ...(name === 'screen' && { maxFramerate: 20 }),
+    ...(name === 'audio' && { priority: 'high', networkPriority: 'high' }),
+    ...(name === 'screen' && { priority: 'medium', networkPriority: 'medium' }),
+  }];
+};
 
 
 /** Under pressure a camera keeps moving (lower resolution); a shared screen keeps its text sharp. */
@@ -182,11 +239,37 @@ function preferSmoothness(name, sender) {
     // Browsers without this setting choose for themselves.
   }
 }
+
+/** Tell the encoder whether detail or continuous motion matters most for this track. */
+function setTrackHint(name, track) {
+  if (!track || name === 'audio' || !('contentHint' in track)) return;
+  try {
+    track.contentHint = name === 'screen' ? 'detail' : 'motion';
+  } catch {
+    // Older WebViews expose the property but reject assignments.
+  }
+}
 // The microphone and camera share one stream id (per person), so receivers treat them as one
 // lip-synced pair instead of two unrelated tracks that drift apart. The screen stays separate.
-const addSender = (pc, name, track, syncStream) => pc.addTransceiver(track, {
-  direction: 'sendonly', sendEncodings: sendEncodings(name), ...(syncStream && name !== 'screen' && { streams: [syncStream] }),
-});
+function addSender(pc, name, track, syncStream) {
+  setTrackHint(name, track);
+  const options = {
+    direction: 'sendonly',
+    sendEncodings: sendEncodings(name),
+    ...(syncStream && name !== 'screen' && { streams: [syncStream] }),
+  };
+  try {
+    return pc.addTransceiver(track, options);
+  } catch (error) {
+    // Some WebViews implement addTransceiver but reject multiple send encodings. Keep calling
+    // usable there with a single camera encoding; errors unrelated to simulcast still surface.
+    if (name !== 'camera' || !['TypeError', 'NotSupportedError'].includes(error?.name)) throw error;
+    return pc.addTransceiver(track, {
+      ...options,
+      sendEncodings: [{ maxBitrate: 550_000, maxFramerate: 24 }],
+    });
+  }
+}
 
 export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onMedia, onState, onError }) {
   const servers = [{ urls: 'stun:stun.cloudflare.com:3478' }, ...iceServers];
@@ -289,7 +372,7 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
     return value;
   }
 
-  function selectedCameras(call, priorityIds, maxCameras = MAX_REMOTE_CAMERAS) {
+  function selectedCameras(call, priorityIds, maxCameras = MAX_REMOTE_CAMERAS, cameraQuality = 'medium') {
     const cameras = (call?.peers || []).filter((peer) => peer.id !== peerId
       && peer.media !== 'p2p' && peer.camera && peer.sfu?.sessionId
       && (peer.sfu.tracks || []).includes('camera'));
@@ -299,9 +382,22 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
       ...cameras,
     ])];
     const limit = Math.max(0, Math.min(MAX_REMOTE_CAMERAS, Math.floor(Number(maxCameras) || 0)));
-    return ordered.slice(0, limit).map((peer) => ({
-      key: `${peer.sfu.sessionId}:camera`, peerId: peer.id, name: 'camera', sessionId: peer.sfu.sessionId,
-    }));
+    return ordered.slice(0, limit).map((peer) => {
+      const item = { key: `${peer.sfu.sessionId}:camera`, peerId: peer.id, name: 'camera', sessionId: peer.sfu.sessionId };
+      const preferredRid = selectSimulcastRid(
+        peer.sfu.rids?.camera,
+        (priorityIds || []).indexOf(peer.id) >= 0 && (priorityIds || []).indexOf(peer.id) < 2,
+        cameraQuality,
+      );
+      if (preferredRid) {
+        item.simulcast = {
+          preferredRid,
+          priorityOrdering: 'asciibetical',
+          ridNotAvailable: 'asciibetical',
+        };
+      }
+      return item;
+    });
   }
 
   async function closeRemote(receiving, items) {
@@ -330,7 +426,7 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
     }
   }
 
-  async function subscribe(call, priorityIds = [], maxCameras = MAX_REMOTE_CAMERAS) {
+  async function subscribe(call, priorityIds = [], maxCameras = MAX_REMOTE_CAMERAS, cameraQuality = 'medium') {
     if (closed) return;
     const wanted = [];
     for (const peer of call?.peers || []) {
@@ -342,12 +438,33 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
         wanted.push({ key: `${peer.sfu.sessionId}:screen`, peerId: peer.id, name: 'screen', sessionId: peer.sfu.sessionId });
       }
     }
-    wanted.push(...selectedCameras(call, priorityIds, maxCameras));
+    wanted.push(...selectedCameras(call, priorityIds, maxCameras, cameraQuality));
     const desired = new Map(wanted.map((item) => [item.key, item]));
     let receiving = subscriber;
     if (!receiving && wanted.length) receiving = await ensureSubscriber();
     if (!receiving) return;
     if (closed || subscriber !== receiving) return;
+
+    const layerChanges = [...receiving.mids.entries()].flatMap(([mid, current]) => {
+      const next = desired.get(current.key);
+      if (!next?.simulcast || current.simulcast?.preferredRid === next.simulcast.preferredRid) return [];
+      return [{ mid, item: next }];
+    });
+    for (let start = 0; start < layerChanges.length; start += 64) {
+      const batch = layerChanges.slice(start, start + 64);
+      const result = await post(`/sfu/${encodeURIComponent(receiving.sessionId)}/tracks/update`, {
+        peerId,
+        tracks: batch.map(({ mid, item }) => ({
+          location: 'remote', sessionId: item.sessionId, trackName: item.name, mid, simulcast: item.simulcast,
+        })),
+      }, 'PUT');
+      if (closed || subscriber !== receiving) return;
+      const outcomes = Array.isArray(result?.tracks) ? result.tracks : [];
+      if (outcomes.length < batch.length || outcomes.some((outcome, index) => (
+        outcome?.errorCode || String(outcome?.mid) !== batch[index].mid
+      ))) throw new Error('Cloudflare could not change a camera quality layer');
+      batch.forEach(({ mid, item }) => receiving.mids.set(mid, item));
+    }
 
     const stale = [...receiving.mids.entries()].filter(([, item]) => !desired.has(item.key));
     const reusableCameras = stale.filter(([, item]) => item.name === 'camera');
@@ -363,6 +480,7 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
           peerId,
           tracks: batch.map((item, index) => ({
             location: 'remote', sessionId: item.sessionId, trackName: item.name, mid: slots[index][0],
+            ...(item.simulcast && { simulcast: item.simulcast }),
           })),
         }, 'PUT');
       } catch (err) {
@@ -407,7 +525,12 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
       try {
         result = await post(`/sfu/${encodeURIComponent(receiving.sessionId)}/tracks`, {
           peerId,
-          tracks: batch.map(({ sessionId, name }) => ({ location: 'remote', sessionId, trackName: name })),
+          tracks: batch.map((item) => ({
+            location: 'remote',
+            sessionId: item.sessionId,
+            trackName: item.name,
+            ...(item.simulcast && { simulcast: item.simulcast }),
+          })),
         });
       } catch (err) {
         // 403 means a publication was replaced after the room update. Leave that batch for the
@@ -449,8 +572,8 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
       publishWork = publishWork.catch(() => {}).then(() => addPublication(name, mediaTrack)).catch(fail);
       return publishWork;
     },
-    sync(call, priorityIds = [], maxCameras = MAX_REMOTE_CAMERAS) {
-      subscribeWork = subscribeWork.catch(() => {}).then(() => subscribe(call, priorityIds, maxCameras)).catch(fail);
+    sync(call, priorityIds = [], maxCameras = MAX_REMOTE_CAMERAS, cameraQuality = 'medium') {
+      subscribeWork = subscribeWork.catch(() => {}).then(() => subscribe(call, priorityIds, maxCameras, cameraQuality)).catch(fail);
       return subscribeWork;
     },
     peerConnections() {
@@ -472,6 +595,7 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
 }
 
 export const cloudflareSfuInternals = {
-  waitForIce, waitForConnection, trackName, sendEncodings, MAX_REMOTE_CAMERAS,
-  mediaStatsDelta, hasVideoPressure, adaptiveCameraLimit,
+  waitForIce, waitForConnection, trackName, sendEncodings, setTrackHint, MAX_REMOTE_CAMERAS,
+  mediaStatsDelta, hasVideoPressure, adaptiveCameraLimit, adaptiveCameraQuality, recommendedCameraLimit,
+  cameraPolicyLimit, selectSimulcastRid,
 };

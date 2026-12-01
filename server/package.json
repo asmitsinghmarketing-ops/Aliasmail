@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/index.js",
+    "pretest": "node --test test/call-simulcast.test.js",
     "dev": "node --watch src/index.js",
     "verify:sfu": "node scripts/verify-cloudflare-sfu-media.js",
     "migrate:tenants": "node scripts/migrate-tenants.js",

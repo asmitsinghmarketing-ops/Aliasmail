@@ -116,7 +116,7 @@ function Video({ stream, className, contain = false, onShape }) {
   return <video ref={element} className={[className, (fit || contain) && 'fit'].filter(Boolean).join(' ')} autoPlay playsInline muted />;
 }
 
-/** Plays one person's voice. Kept apart from the pictures so it carries on when they aren't shown. */
+/** Plays one person's voice. Kept apart from the pictures so it carries on when hidden. */
 function Voice({ stream, speaker, onBlocked, onOutputError, onSpeakerFallback }) {
   const element = useRef(null);
   const reports = useRef({ onBlocked, onOutputError, onSpeakerFallback });
@@ -163,7 +163,7 @@ function Voice({ stream, speaker, onBlocked, onOutputError, onSpeakerFallback })
   return <audio ref={element} autoPlay />;
 }
 
-/** Who is talking right now: the loudest voice above a low level, held briefly through pauses. */
+/** Who is talking now: the loudest voice above a low level, held briefly through pauses. */
 function useSpeaker(voices) {
   const [speaker, setSpeaker] = useState(null);
   const key = voices.map(({ id, stream }) => `${id}:${stream?.id}`).join();
@@ -978,6 +978,7 @@ function InfoPanel({ state }) {
             <div><dt>Jitter</dt><dd>{diagnostics.jitterMs.toFixed(0)} ms</dd></div>
             <div><dt>Media path</dt><dd>{mediaPath}</dd></div>
             <div><dt>Video received</dt><dd>{diagnostics.videoFps.toFixed(1)} FPS · {videoResolution}</dd></div>
+            {localSfu && <div><dt>Camera layer mode</dt><dd>{diagnostics.cameraLayerQuality || 'medium'}</dd></div>}
             <div><dt>Frames dropped</dt><dd>{diagnostics.videoDropPercent.toFixed(1)}% · {diagnostics.videoDecodeMsPerFrame.toFixed(1)} ms decode/frame</dd></div>
             <div><dt>Video freezes</dt><dd>{diagnostics.videoFreezeCount} · {(diagnostics.videoFreezeDurationMs / 1000).toFixed(1)} sec</dd></div>
             <div><dt>Camera sent</dt><dd>{diagnostics.sentVideoFps.toFixed(1)} FPS · {sentVideoResolution}</dd></div>
@@ -1532,9 +1533,6 @@ export default function CallRoom({ state }) {
   const speaker = useSpeaker(voices);
   const lastSpoke = useRef(null);
   if (speaker && speaker !== me) lastSpoke.current = speaker;
-  useEffect(() => {
-    setSfuVideoPriority([speaker, pinned, lastSpoke.current]);
-  }, [speaker, pinned, call.id]);
 
   const ringing = call.invited.filter((invite) => invite.status === 'ringing');
   const myPeer = call.peers.find((peer) => peer.id === me);
@@ -1544,6 +1542,16 @@ export default function CallRoom({ state }) {
   const presenter = state.sharing && state.localScreen
     ? { id: me, name: 'You', address: myPeer?.address, sharing: true, screenStream: state.localScreen, isMe: true }
     : remotePresenter;
+  const presentationActive = state.sharing || peers.some((peer) => peer.sharing);
+  useEffect(() => {
+    setSfuVideoPriority([remotePresenter?.id, speaker, pinned, lastSpoke.current], {
+      presenting: presentationActive,
+      compact: minimized || miniHidden || nativePictureInPicture,
+    });
+  }, [
+    speaker, pinned, call.id, remotePresenter?.id, presentationActive,
+    minimized, miniHidden, nativePictureInPicture,
+  ]);
   const title = call.title
     ? call.title
     : peers.length

@@ -8,6 +8,7 @@
 import { api, LOGOUT_EVENT } from './api.js';
 import {
   createCloudflareSfu, mediaStatsDelta, MAX_REMOTE_CAMERAS, hasVideoPressure, adaptiveCameraLimit,
+  adaptiveCameraQuality, recommendedCameraLimit, cameraPolicyLimit,
 } from './cloudflareSfu.js';
 import { notify as notifyLive, subscribe as subscribeLive } from './live.js';
 import { canNativeScreenShare, startNativeScreenShare } from './nativeScreenShare.js';
@@ -37,6 +38,13 @@ const CAMERA_BITRATE = [1_500_000, 1_500_000, 900_000, 650_000, 450_000, 350_000
 const SCREEN_BITRATE = 1_200_000;
 const OFFLINE_NOTICE = 'You’re offline. The call will reconnect when your connection is back.';
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const browserNavigator = typeof navigator === 'undefined' ? {} : navigator;
+const DEVICE_VIDEO_LIMIT = recommendedCameraLimit({
+  mobile: /Android|iPhone|iPad|iPod|Mobile/i.test(browserNavigator.userAgent || ''),
+  cores: browserNavigator.hardwareConcurrency,
+  memory: browserNavigator.deviceMemory,
+  saveData: browserNavigator.connection?.saveData,
+});
 
 const IDLE = {
   phase: 'idle', // idle | joining | in-call | ended
@@ -62,7 +70,7 @@ const IDLE = {
   unread: 0, // chat messages that came in while the chat wasn't open
   networkQuality: 'unknown', // unknown | good | fair | poor
   mediaDiagnostics: null, // local WebRTC quality readings; never sent to the server
-  videoReceiveLimit: MAX_REMOTE_CAMERAS,
+  videoReceiveLimit: DEVICE_VIDEO_LIMIT,
   mediaUsage: null, // local WebRTC byte counters for this call; never sent to the server
 };
 
@@ -101,7 +109,11 @@ let sfu = null;
 let sfuMedia = new Map(); // peer id -> { audio, camera, screen }
 let sfuSources = new Map(); // peer id -> current publisher session id
 let sfuVideoPriority = [];
-let sfuVideoLimit = MAX_REMOTE_CAMERAS;
+let sfuVideoLimit = DEVICE_VIDEO_LIMIT;
+let sfuVideoPolicyLimit = DEVICE_VIDEO_LIMIT;
+let sfuVideoPaused = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+let sfuCameraQuality = 'adaptive';
+let sfuCameraHealthySamples = 0;
 let sfuVideoStressSamples = 0;
 let sfuVideoHealthySince = 0;
 let sfuVideoLastIncreaseAt = 0;
@@ -148,11 +160,19 @@ function receiveSfuTrack(peerId, name, track, sessionId, options = {}) {
   publishPeers();
 }
 
-export function setSfuVideoPriority(peerIds = []) {
+const effectiveSfuVideoLimit = () => cameraPolicyLimit(
+  Math.min(sfuVideoLimit, sfuVideoPolicyLimit),
+  { hidden: sfuVideoPaused },
+);
+
+export function setSfuVideoPriority(peerIds = [], { presenting = false, compact = false } = {}) {
   sfuVideoPriority = [...new Set(peerIds.filter((id) => typeof id === 'string' && id && id !== state.me))];
+  sfuVideoPolicyLimit = cameraPolicyLimit(DEVICE_VIDEO_LIMIT, { presenting, compact });
+  const videoReceiveLimit = effectiveSfuVideoLimit();
   if (state.phase === 'in-call' && sfu && state.call) {
-    sfu.sync(state.call, sfuVideoPriority, sfuVideoLimit).catch(() => {});
+    sfu.sync(state.call, sfuVideoPriority, videoReceiveLimit, sfuCameraQuality).catch(() => {});
   }
+  if (state.phase === 'in-call' && state.videoReceiveLimit !== videoReceiveLimit) set({ videoReceiveLimit });
 }
 
 function reportSfuError(err) {
@@ -176,7 +196,7 @@ function reportSfuError(err) {
       sfuRetryTimer = null;
       if (state.phase !== 'in-call' || !usesSfu()) return;
       ensureSfu();
-      sfu?.sync(state.call, sfuVideoPriority, sfuVideoLimit).catch(() => {});
+      sfu?.sync(state.call, sfuVideoPriority, effectiveSfuVideoLimit(), sfuCameraQuality).catch(() => {});
     }, wait);
     return;
   }
@@ -644,7 +664,7 @@ function updateSfuVideoLimit(quality, diagnostics, now = Date.now()) {
   const nextLimit = adaptiveCameraLimit(sfuVideoLimit, quality, diagnostics, sfuVideoStressSamples, healthyForMs);
   if (nextLimit > sfuVideoLimit && now - sfuVideoLastIncreaseAt < 15_000) return sfuVideoLimit;
   if (nextLimit > sfuVideoLimit) sfuVideoLastIncreaseAt = now;
-  sfuVideoLimit = nextLimit;
+  sfuVideoLimit = Math.min(DEVICE_VIDEO_LIMIT, nextLimit);
   return sfuVideoLimit;
 }
 
@@ -684,16 +704,28 @@ async function sampleNetwork() {
     recordSfuUsage(holders, samples);
     const qualities = holders.filter(({ pc }) => pc.connectionState === 'connected').map((holder) => holder.network?.quality || 'unknown');
     const networkQuality = qualities.includes('poor') ? 'poor' : qualities.includes('fair') ? 'fair' : qualities.includes('good') ? 'good' : 'unknown';
-    const previousVideoLimit = sfuVideoLimit;
-    const videoReceiveLimit = updateSfuVideoLimit(networkQuality, summarizeMediaDiagnostics(samples, networkQuality, sfuVideoLimit));
-    const mediaDiagnostics = summarizeMediaDiagnostics(samples, networkQuality, videoReceiveLimit);
-    if (state.networkQuality !== networkQuality || state.videoReceiveLimit !== videoReceiveLimit) {
-      set({ networkQuality, videoReceiveLimit, mediaDiagnostics });
+    const previousVideoLimit = effectiveSfuVideoLimit();
+    updateSfuVideoLimit(networkQuality, summarizeMediaDiagnostics(samples, networkQuality, sfuVideoLimit));
+    const effectiveVideoReceiveLimit = effectiveSfuVideoLimit();
+    const previousCameraQuality = sfuCameraQuality;
+    const baseDiagnostics = summarizeMediaDiagnostics(samples, networkQuality, effectiveVideoReceiveLimit);
+    const cameraPressured = networkQuality === 'poor' || hasVideoPressure(baseDiagnostics);
+    sfuCameraHealthySamples = cameraPressured ? 0 : sfuCameraHealthySamples + 1;
+    sfuCameraQuality = adaptiveCameraQuality(
+      sfuCameraQuality,
+      networkQuality,
+      baseDiagnostics,
+      sfuCameraHealthySamples,
+    );
+    const mediaDiagnostics = { ...baseDiagnostics, cameraLayerQuality: sfuCameraQuality };
+    if (state.networkQuality !== networkQuality || state.videoReceiveLimit !== effectiveVideoReceiveLimit) {
+      set({ networkQuality, videoReceiveLimit: effectiveVideoReceiveLimit, mediaDiagnostics });
     } else {
       set({ mediaDiagnostics });
     }
-    if (sfu && state.call && videoReceiveLimit !== previousVideoLimit) {
-      sfu.sync(state.call, sfuVideoPriority, videoReceiveLimit).catch(() => {});
+    if (sfu && state.call
+      && (effectiveVideoReceiveLimit !== previousVideoLimit || sfuCameraQuality !== previousCameraQuality)) {
+      sfu.sync(state.call, sfuVideoPriority, effectiveVideoReceiveLimit, sfuCameraQuality).catch(() => {});
     }
     await Promise.all([...connections.values()].map((connection) => sampleConnection(connection).catch(() => null)));
     tuneSenders();
@@ -970,7 +1002,7 @@ function catchUp() {
   transport?.refresh?.().then(applyCall).catch(() => {});
   if (localUsesSfu() && !sfu) {
     ensureSfu();
-    sfu?.sync(state.call, sfuVideoPriority, sfuVideoLimit).catch(() => {});
+    sfu?.sync(state.call, sfuVideoPriority, effectiveSfuVideoLimit(), sfuCameraQuality).catch(() => {});
   }
   for (const connection of connections.values()) {
     if (!['connected', 'new'].includes(connection.pc.connectionState)) recover(connection);
@@ -1020,7 +1052,11 @@ function tearDown() {
   sfuMedia = new Map();
   sfuSources = new Map();
   sfuVideoPriority = [];
-  sfuVideoLimit = MAX_REMOTE_CAMERAS;
+  sfuVideoLimit = DEVICE_VIDEO_LIMIT;
+  sfuVideoPolicyLimit = DEVICE_VIDEO_LIMIT;
+  sfuVideoPaused = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  sfuCameraQuality = 'adaptive';
+  sfuCameraHealthySamples = 0;
   sfuVideoStressSamples = 0;
   sfuVideoHealthySince = 0;
   sfuVideoLastIncreaseAt = 0;
@@ -1076,7 +1112,7 @@ function applyCall(call, servers) {
     }
     if (localSfu) {
       ensureSfu();
-      sfu?.sync(call, sfuVideoPriority, sfuVideoLimit).catch(() => {});
+      sfu?.sync(call, sfuVideoPriority, effectiveSfuVideoLimit(), sfuCameraQuality).catch(() => {});
     } else if (sfu) {
       sfu.close();
       sfu = null;
@@ -1137,7 +1173,7 @@ function enter({ call, peerId, iceServers: servers }, notice, via, { muted = fal
     mediaUsage: null,
     mediaDiagnostics: null,
     networkQuality: 'unknown',
-    videoReceiveLimit: sfuVideoLimit,
+    videoReceiveLimit: effectiveSfuVideoLimit(),
     speakerDevice: saved.audiooutput || 'default',
     cameraDevice: saved.videoinput,
   });
@@ -1630,6 +1666,15 @@ window.addEventListener('offline', () => {
   if (state.phase === 'in-call') set({ notice: OFFLINE_NOTICE });
 });
 document.addEventListener('visibilitychange', () => {
+  const paused = document.visibilityState !== 'visible';
+  if (paused !== sfuVideoPaused) {
+    sfuVideoPaused = paused;
+    const videoReceiveLimit = effectiveSfuVideoLimit();
+    if (state.phase === 'in-call' && localUsesSfu() && sfu && state.call) {
+      sfu.sync(state.call, sfuVideoPriority, videoReceiveLimit, sfuCameraQuality).catch(() => {});
+    }
+    if (state.phase === 'in-call') set({ videoReceiveLimit });
+  }
   if (document.visibilityState !== 'visible') return;
   catchUp();
   void resumeDevices();

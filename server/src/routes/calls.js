@@ -11,6 +11,7 @@ import { Router } from 'express';
 import config from '../config.js';
 import { cloudflareSfuEnabled, cloudflareSfuRequest, createCloudflareSfuSession } from '../cloudflare-sfu.js';
 import { cloudflareTurnEnabled, cloudflareTurnServers } from '../cloudflare-turn.js';
+import { parseSimulcastRids, simulcastOptionsForTrack } from '../call-simulcast.js';
 import { requireAuth, safeEqual } from '../auth.js';
 import { HttpError } from '../errors.js';
 import { nameOf, personOf, teammate } from '../team.js';
@@ -76,7 +77,11 @@ const publicCall = (call, { forGuest = false } = {}) => ({
     muted: peer.muted, camera: peer.camera, sharing: peer.sharing, hand: peer.hand, recording: peer.recording,
     reaction: reactionOf(peer),
     ...(peer.media !== 'p2p' && peer.sfu?.publisher?.ready && {
-      sfu: { sessionId: peer.sfu.publisher.sessionId, tracks: [...peer.sfu.publisher.tracks] },
+      sfu: {
+        sessionId: peer.sfu.publisher.sessionId,
+        tracks: [...peer.sfu.publisher.tracks],
+        rids: { camera: [...(peer.sfu.publisher.rids?.get('camera') || [])] },
+      },
     }),
   })),
   lobby: forGuest ? [] : [...call.guests.values()].filter((guest) => guest.status === 'waiting').map((guest) => ({ id: guest.id, name: guest.name, since: guest.since })),
@@ -293,14 +298,17 @@ const ownedSfuSession = (peer, value, role) => {
   return sessionId;
 };
 
-const publishedSfuTrack = (call, requesterId, locator) => {
+const publishedSfuPublisher = (call, requesterId, locator) => {
   const sessionId = String(locator?.sessionId || '');
   const trackName = String(locator?.trackName || '');
-  if (!SFU_TRACKS.has(trackName)) return false;
-  return [...call.peers].some(([id, peer]) => id !== requesterId
-    && peer.sfu?.publisher?.ready
-    && peer.sfu.publisher.sessionId === sessionId
-    && peer.sfu.publisher.tracks.has(trackName));
+  if (!SFU_TRACKS.has(trackName)) return null;
+  for (const [id, peer] of call.peers) {
+    if (id === requesterId || !peer.sfu?.publisher?.ready
+      || peer.sfu.publisher.sessionId !== sessionId
+      || !peer.sfu.publisher.tracks.has(trackName)) continue;
+    return peer.sfu.publisher;
+  }
+  return null;
 };
 
 /**
@@ -317,7 +325,15 @@ const createSfuHandlers = (findPeer) => ({
     if (!created?.sessionId || !SFU_SESSION.test(created.sessionId)) throw new HttpError(502, 'Cloudflare returned an invalid SFU session');
     const media = sfuState(peer);
     media.sessions.set(created.sessionId, role);
-    if (role === 'publish') media.publisher = { sessionId: created.sessionId, allocated: new Set(), tracks: new Set(), ready: false };
+    if (role === 'publish') {
+      media.publisher = {
+        sessionId: created.sessionId,
+        allocated: new Set(),
+        tracks: new Set(),
+        rids: new Map(),
+        ready: false,
+      };
+    }
     res.status(201).json({ sessionId: created.sessionId });
   },
 
@@ -343,17 +359,31 @@ const createSfuHandlers = (findPeer) => ({
       });
     } else {
       tracks = requested.map((track) => {
-        if (!publishedSfuTrack(call, peerId, track)) throw new HttpError(403, 'That SFU publication is not available in this call');
-        return { location: 'remote', sessionId: String(track.sessionId), trackName: String(track.trackName) };
+        const publisher = publishedSfuPublisher(call, peerId, track);
+        if (!publisher) throw new HttpError(403, 'That SFU publication is not available in this call');
+        const simulcast = simulcastOptionsForTrack(track, publisher.rids?.get('camera') || []);
+        return {
+          location: 'remote',
+          sessionId: String(track.sessionId),
+          trackName: String(track.trackName),
+          ...(simulcast && { simulcast }),
+        };
       });
     }
     const body = { tracks };
-    if (req.body?.sessionDescription) body.sessionDescription = sfuDescription(req.body.sessionDescription);
+    const sessionDescription = req.body?.sessionDescription ? sfuDescription(req.body.sessionDescription) : null;
+    if (sessionDescription) body.sessionDescription = sessionDescription;
     const result = await cloudflareSfuRequest(`sessions/${sessionId}/tracks/new`, { body });
     if (local) {
       const outcomes = Array.isArray(result?.tracks) ? result.tracks : [];
       tracks.forEach((track, index) => {
-        if (!outcomes[index]?.errorCode && outcomes[index]?.mid !== undefined) media.publisher.allocated.add(track.trackName);
+        if (media.publisher?.sessionId !== sessionId || outcomes[index]?.errorCode || outcomes[index]?.mid === undefined) return;
+        media.publisher.allocated.add(track.trackName);
+        if (track.trackName === 'camera') {
+          media.publisher.rids.set(track.trackName, sessionDescription
+            ? parseSimulcastRids(sessionDescription.sdp, track.mid)
+            : []);
+        }
       });
     }
     res.json(result);
@@ -369,8 +399,16 @@ const createSfuHandlers = (findPeer) => ({
       if (!/^[a-zA-Z0-9_-]{1,32}$/.test(mid) || track?.location !== 'remote') {
         throw new HttpError(400, 'Invalid remote SFU track update');
       }
-      if (!publishedSfuTrack(call, peerId, track)) throw new HttpError(403, 'That SFU publication is not available in this call');
-      return { location: 'remote', sessionId: String(track.sessionId), trackName: String(track.trackName), mid };
+      const publisher = publishedSfuPublisher(call, peerId, track);
+      if (!publisher) throw new HttpError(403, 'That SFU publication is not available in this call');
+      const simulcast = simulcastOptionsForTrack(track, publisher.rids?.get('camera') || []);
+      return {
+        location: 'remote',
+        sessionId: String(track.sessionId),
+        trackName: String(track.trackName),
+        mid,
+        ...(simulcast && { simulcast }),
+      };
     });
     const result = await cloudflareSfuRequest(`sessions/${sessionId}/tracks/update`, {
       method: 'PUT', body: { tracks },
