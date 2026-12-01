@@ -7,7 +7,7 @@ import { Capacitor } from '@capacitor/core';
 import { api } from '../api.js';
 import {
   admitGuest, answerControl, canShareScreen, chooseDevice, clearNotice, hangUp, inviteToCall, meetingCode, meetingLink, react, REACTIONS,
-  requestControl, resendChat, retryMicrophone, sendChat, sendControlInput, setChatOpen, setRecording, sharePicture, stopControl, toggleCamera, toggleHand, toggleMute, toggleScreen,
+  requestControl, resendChat, retryMicrophone, sendChat, sendControlInput, setChatOpen, setRecording, setSfuVideoPriority, sharePicture, stopControl, toggleCamera, toggleHand, toggleMute, toggleScreen,
 } from '../calls.js';
 import { createCallRecorder, downloadRecording, recordingSupported } from '../callRecording.js';
 import { createRecordingUpload } from '../recordingUpload.js';
@@ -922,8 +922,28 @@ const SHORTCUTS = [
   ['Esc', 'Close a panel or menu'],
 ];
 
+const formatBytes = (bytes) => bytes >= 1_000_000_000 ? `${(bytes / 1_000_000_000).toFixed(2)} GB`
+  : bytes >= 1_000_000 ? `${(bytes / 1_000_000).toFixed(1)} MB`
+    : `${Math.round(bytes / 1_000)} KB`;
+
 function InfoPanel({ state }) {
   const { call } = state;
+  const usage = state.mediaUsage;
+  const diagnostics = state.mediaDiagnostics;
+  const measuredMs = usage ? usage.updatedAt - usage.startedAt : 0;
+  const receivedBytes = usage ? usage.receivedAudioBytes + usage.receivedVideoBytes : 0;
+  const hourlyRate = measuredMs >= 30_000 ? receivedBytes * 3_600_000 / measuredMs / 1_000_000_000 : null;
+  const localPeer = call.peers.find((peer) => peer.id === state.me);
+  const localSfu = call.media === 'sfu' && localPeer?.media !== 'p2p';
+  const videoResolution = diagnostics?.videoWidth && diagnostics?.videoHeight
+    ? `${diagnostics.videoWidth} × ${diagnostics.videoHeight}`
+    : '—';
+  const sentVideoResolution = diagnostics?.sentVideoWidth && diagnostics?.sentVideoHeight
+    ? `${diagnostics.sentVideoWidth} × ${diagnostics.sentVideoHeight}`
+    : '—';
+  const mediaPath = diagnostics?.route === 'relay'
+    ? `Relay · ${diagnostics.protocol.toUpperCase()}`
+    : diagnostics?.route === 'direct' ? `Direct · ${diagnostics.protocol.toUpperCase()}` : '—';
   return (
     <>
       <section className="nx-section">
@@ -936,6 +956,37 @@ function InfoPanel({ state }) {
         </dl>
         {call.code && <p className="nx-note nx-secure"><Icon name="lock" size={15} /> Guests can’t enter until someone here lets them in.</p>}
       </section>
+      {usage?.transport === 'cloudflare-sfu' && (
+        <section className="nx-section">
+          <h3>Media usage · this device</h3>
+          <dl className="nx-facts">
+            <div><dt>Received via SFU</dt><dd>{formatBytes(receivedBytes)}</dd></div>
+            <div><dt>Video received</dt><dd>{formatBytes(usage.receivedVideoBytes)}</dd></div>
+            <div><dt>Video sent</dt><dd>{formatBytes(usage.sentVideoBytes)}</dd></div>
+            <div><dt>Measured</dt><dd>{Math.floor(measuredMs / 1000)} sec</dd></div>
+            {hourlyRate !== null && <div><dt>Observed receive rate</dt><dd>{hourlyRate.toFixed(2)} GB/hour</dd></div>}
+          </dl>
+          <p className="nx-note">Browser RTP counters are an estimate of SFU egress, not your Cloudflare bill. These measurements stay on this device.</p>
+        </section>
+      )}
+      {diagnostics && (
+        <section className="nx-section">
+          <h3>Call quality · this device</h3>
+          <dl className="nx-facts">
+            <div><dt>Connection</dt><dd>{diagnostics.networkQuality}{diagnostics.rttMs ? ` · ${diagnostics.rttMs} ms RTT` : ''}</dd></div>
+            <div><dt>Packet loss</dt><dd>{diagnostics.packetLossPercent.toFixed(1)}%</dd></div>
+            <div><dt>Jitter</dt><dd>{diagnostics.jitterMs.toFixed(0)} ms</dd></div>
+            <div><dt>Media path</dt><dd>{mediaPath}</dd></div>
+            <div><dt>Video received</dt><dd>{diagnostics.videoFps.toFixed(1)} FPS · {videoResolution}</dd></div>
+            <div><dt>Frames dropped</dt><dd>{diagnostics.videoDropPercent.toFixed(1)}% · {diagnostics.videoDecodeMsPerFrame.toFixed(1)} ms decode/frame</dd></div>
+            <div><dt>Video freezes</dt><dd>{diagnostics.videoFreezeCount} · {(diagnostics.videoFreezeDurationMs / 1000).toFixed(1)} sec</dd></div>
+            <div><dt>Camera sent</dt><dd>{diagnostics.sentVideoFps.toFixed(1)} FPS · {sentVideoResolution}</dd></div>
+            {diagnostics.qualityLimitationReason && <div><dt>Sender limit</dt><dd>{diagnostics.qualityLimitationReason}</dd></div>}
+            {localSfu && <div><dt>Camera feeds enabled</dt><dd>{diagnostics.videoReceiveLimit} of {diagnostics.maxVideoReceiveLimit}</dd></div>}
+          </dl>
+          <p className="nx-note">Browser WebRTC readings are approximate and stay on this device.</p>
+        </section>
+      )}
       {!state.guest && (
         <section className="nx-section">
           <h3>Joining info</h3>
@@ -1481,6 +1532,9 @@ export default function CallRoom({ state }) {
   const speaker = useSpeaker(voices);
   const lastSpoke = useRef(null);
   if (speaker && speaker !== me) lastSpoke.current = speaker;
+  useEffect(() => {
+    setSfuVideoPriority([speaker, pinned, lastSpoke.current]);
+  }, [speaker, pinned, call.id]);
 
   const ringing = call.invited.filter((invite) => invite.status === 'ringing');
   const myPeer = call.peers.find((peer) => peer.id === me);

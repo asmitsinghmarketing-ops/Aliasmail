@@ -65,7 +65,7 @@ test('the browser SFU publishes, adds screen media, subscribes, and renegotiates
     });
     await sfu.start({ audio: { kind: 'audio' }, camera: { kind: 'video' }, screen: null });
     await sfu.replace('screen', { kind: 'video' });
-    await sfu.sync({ peers: [{ id: 'other', sfu: { sessionId: 'remote-publisher', tracks: ['audio', 'camera'] } }] });
+    await sfu.sync({ peers: [{ id: 'other', camera: true, sfu: { sessionId: 'remote-publisher', tracks: ['audio', 'camera'] } }] });
 
     const local = requests.filter(({ path, body }) => path.endsWith('/tracks') && body.tracks[0].location === 'local');
     assert.deepEqual(local[0].body.tracks.map((track) => track.trackName), ['audio', 'camera']);
@@ -80,6 +80,110 @@ test('the browser SFU publishes, adds screen media, subscribes, and renegotiates
     assert.equal(media[0][3], 'remote-publisher');
     sfu.close();
   } finally {
+    globalThis.RTCPeerConnection = previous;
+  }
+});
+
+test('large rooms keep every audio track and only nine prioritized camera subscriptions', async () => {
+  const previous = globalThis.RTCPeerConnection;
+  globalThis.RTCPeerConnection = PeerConnection;
+  PeerConnection.instances = [];
+  const requests = [];
+  const allocated = new Map();
+  let mid = 0;
+  const post = async (path, body, method = 'POST') => {
+    requests.push({ path, body, method });
+    if (path === '/sfu/session') return { sessionId: 'subscriber-large-room' };
+    if (path.endsWith('/tracks') && method === 'POST') {
+      return {
+        tracks: body.tracks.map((track) => {
+          const value = String(mid++);
+          allocated.set(`${track.sessionId}:${track.trackName}`, value);
+          return { mid: value };
+        }),
+        sessionDescription: { type: 'offer', sdp: 'sfu-offer' },
+      };
+    }
+    if (path.endsWith('/tracks/update')) return { tracks: body.tracks.map(({ mid: trackMid }) => ({ mid: trackMid })) };
+    if (path.endsWith('/tracks/close')) return { tracks: body.tracks.map(({ mid: trackMid }) => ({ mid: trackMid })) };
+    if (path.endsWith('/renegotiate')) return { ok: true };
+    throw new Error(`Unexpected request ${path}`);
+  };
+  const peers = Array.from({ length: 12 }, (_, index) => ({
+    id: `peer-${index + 1}`,
+    camera: true,
+    sfu: { sessionId: `publisher-${String(index + 1).padStart(4, '0')}`, tracks: ['audio', 'camera'] },
+  }));
+  const sfu = createCloudflareSfu({ post, peerId: 'me' });
+
+  try {
+    await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, ['peer-12']);
+    const firstRequest = requests.find(({ path }) => path.endsWith('/tracks') && !path.includes('/renegotiate'));
+    const initial = firstRequest.body.tracks;
+    assert.equal(initial.filter(({ trackName }) => trackName === 'audio').length, 12);
+    assert.equal(initial.filter(({ trackName }) => trackName === 'camera').length, 9);
+    assert.ok(initial.some(({ sessionId, trackName }) => sessionId === 'publisher-0012' && trackName === 'camera'));
+
+    await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, ['peer-11']);
+    const update = requests.find(({ path }) => path.endsWith('/tracks/update'));
+    assert.deepEqual(update.body.tracks.map(({ sessionId, trackName }) => [sessionId, trackName]), [['publisher-0011', 'camera']]);
+    assert.equal(update.method, 'PUT');
+
+    const sharingPeers = peers.map((peer) => peer.id === 'peer-1' ? {
+      ...peer, sharing: true, sfu: { ...peer.sfu, tracks: [...peer.sfu.tracks, 'screen'] },
+    } : peer);
+    await sfu.sync({ peers: [{ id: 'me' }, ...sharingPeers] }, ['peer-11']);
+    const screenMid = allocated.get('publisher-0001:screen');
+    assert.ok(screenMid);
+    await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, ['peer-11']);
+    const close = requests.find(({ path }) => path.endsWith('/tracks/close'));
+    assert.equal(close.method, 'PUT');
+    assert.ok(close.body.tracks.some(({ mid: closedMid }) => closedMid === screenMid));
+  } finally {
+    sfu.close();
+    globalThis.RTCPeerConnection = previous;
+  }
+});
+
+test('lower camera subscription limits retain every audio subscription', async () => {
+  const previous = globalThis.RTCPeerConnection;
+  globalThis.RTCPeerConnection = PeerConnection;
+  PeerConnection.instances = [];
+  const requests = [];
+  let mid = 0;
+  const post = async (path, body, method = 'POST') => {
+    requests.push({ path, body, method });
+    if (path === '/sfu/session') return { sessionId: 'subscriber-adaptive' };
+    if (path.endsWith('/tracks') && method === 'POST') {
+      return {
+        tracks: body.tracks.map(() => ({ mid: String(mid++) })),
+        sessionDescription: { type: 'offer', sdp: 'sfu-offer' },
+      };
+    }
+    if (path.endsWith('/tracks/update')) return { tracks: body.tracks.map(({ mid: trackMid }) => ({ mid: trackMid })) };
+    if (path.endsWith('/tracks/close')) return { tracks: body.tracks.map(({ mid: trackMid }) => ({ mid: trackMid })) };
+    if (path.endsWith('/renegotiate')) return { ok: true };
+    throw new Error(`Unexpected request ${path}`);
+  };
+  const peers = Array.from({ length: 8 }, (_, index) => ({
+    id: `adaptive-${index}`,
+    camera: true,
+    sfu: { sessionId: `adaptive-publisher-${index}`, tracks: ['audio', 'camera'] },
+  }));
+  const sfu = createCloudflareSfu({ post, peerId: 'me' });
+
+  try {
+    await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, ['adaptive-7'], 4);
+    const first = requests.find(({ path }) => path.endsWith('/tracks') && !path.includes('/renegotiate'));
+    assert.equal(first.body.tracks.filter(({ trackName }) => trackName === 'audio').length, 8);
+    assert.equal(first.body.tracks.filter(({ trackName }) => trackName === 'camera').length, 4);
+
+    await sfu.sync({ peers: [{ id: 'me' }, ...peers] }, ['adaptive-6'], 2);
+    const close = requests.find(({ path }) => path.endsWith('/tracks/close'));
+    assert.equal(close.body.tracks.length, 2);
+    assert.equal(close.method, 'PUT');
+  } finally {
+    sfu.close();
     globalThis.RTCPeerConnection = previous;
   }
 });
@@ -124,4 +228,103 @@ test('SFU helper only accepts known publication names', () => {
   assert.equal(cloudflareSfuInternals.sendEncodings('audio')[0].maxBitrate, 48_000);
   assert.equal(cloudflareSfuInternals.sendEncodings('camera')[0].maxBitrate, 550_000);
   assert.equal(cloudflareSfuInternals.sendEncodings('screen')[0].maxBitrate, 1_500_000);
+});
+
+test('media usage deltas separate audio and video and tolerate counter resets', () => {
+  const deltaOf = cloudflareSfuInternals.mediaStatsDelta;
+  const usage = (delta) => Object.fromEntries([
+    'receivedAudioBytes', 'receivedVideoBytes', 'sentAudioBytes', 'sentVideoBytes',
+  ].map((key) => [key, delta[key]]));
+  const first = deltaOf(new Map([
+    ['audio-in', { id: 'audio-in', type: 'inbound-rtp', kind: 'audio', bytesReceived: 120 }],
+    ['video-in', { id: 'video-in', type: 'inbound-rtp', kind: 'video', bytesReceived: 300 }],
+    ['video-out', { id: 'video-out', type: 'outbound-rtp', kind: 'video', bytesSent: 80 }],
+    ['remote', { id: 'remote', type: 'inbound-rtp', kind: 'video', bytesReceived: 900, isRemote: true }],
+  ]));
+  assert.deepEqual(usage(first.delta), {
+    receivedAudioBytes: 120, receivedVideoBytes: 300, sentAudioBytes: 0, sentVideoBytes: 80,
+  });
+
+  const next = deltaOf(new Map([
+    ['audio-in', { id: 'audio-in', type: 'inbound-rtp', kind: 'audio', bytesReceived: 150 }],
+    ['video-in', { id: 'video-in', type: 'inbound-rtp', kind: 'video', bytesReceived: 330 }],
+    ['video-out', { id: 'video-out', type: 'outbound-rtp', kind: 'video', bytesSent: 95 }],
+  ]), first.totals);
+  assert.deepEqual(usage(next.delta), {
+    receivedAudioBytes: 30, receivedVideoBytes: 30, sentAudioBytes: 0, sentVideoBytes: 15,
+  });
+
+  const reset = deltaOf(new Map([
+    ['video-in', { id: 'video-in', type: 'inbound-rtp', kind: 'video', bytesReceived: 5 }],
+  ]), next.totals);
+  assert.equal(reset.delta.receivedVideoBytes, 0);
+  const afterReset = deltaOf(new Map([
+    ['video-in', { id: 'video-in', type: 'inbound-rtp', kind: 'video', bytesReceived: 17 }],
+  ]), reset.totals);
+  assert.equal(afterReset.delta.receivedVideoBytes, 12);
+});
+
+test('video diagnostics calculate frame, freeze, decode, and jitter deltas', () => {
+  const deltaOf = cloudflareSfuInternals.mediaStatsDelta;
+  const first = deltaOf(new Map([
+    ['video-in', {
+      id: 'video-in', type: 'inbound-rtp', kind: 'video', timestamp: 1000, bytesReceived: 100,
+      framesDecoded: 60, framesDropped: 4, freezeCount: 0, totalFreezesDuration: 0,
+      totalDecodeTime: 0.3, jitter: 0.02, jitterBufferEmittedCount: 60, jitterBufferDelay: 0.06,
+      frameWidth: 640, frameHeight: 360, framesPerSecond: 20,
+    }],
+    ['video-out', {
+      id: 'video-out', type: 'outbound-rtp', kind: 'video', bytesSent: 100,
+      framesPerSecond: 24, frameWidth: 1280, frameHeight: 720, qualityLimitationReason: 'cpu',
+    }],
+  ]));
+  const next = deltaOf(new Map([
+    ['video-in', {
+      id: 'video-in', type: 'inbound-rtp', kind: 'video', timestamp: 5000, bytesReceived: 200,
+      framesDecoded: 90, framesDropped: 10, freezeCount: 1, totalFreezesDuration: 0.5,
+      totalDecodeTime: 0.9, jitter: 0.03, jitterBufferEmittedCount: 90, jitterBufferDelay: 0.12,
+      frameWidth: 1280, frameHeight: 720, framesPerSecond: 25,
+    }],
+    ['video-out', {
+      id: 'video-out', type: 'outbound-rtp', kind: 'video', bytesSent: 200,
+      framesPerSecond: 15, frameWidth: 640, frameHeight: 360, qualityLimitationReason: 'bandwidth',
+    }],
+  ]), first.totals);
+
+  assert.equal(next.delta.videoFramesDecoded, 30);
+  assert.equal(next.delta.videoFramesDropped, 6);
+  assert.equal(next.delta.videoFreezeCount, 1);
+  assert.equal(next.delta.videoFreezeDurationMs, 500);
+  assert.ok(Math.abs(next.delta.videoDecodeTimeMs - 600) < 0.001);
+  assert.equal(next.delta.videoFps, 25);
+  assert.equal(next.delta.jitterMs, 30);
+  assert.equal(next.delta.videoWidth, 1280);
+  assert.equal(next.delta.videoHeight, 720);
+  assert.equal(next.delta.sentVideoFps, 15);
+  assert.equal(next.delta.qualityLimitationReason, 'bandwidth');
+});
+
+test('adaptive camera limits downshift for poor conditions and recover slowly', () => {
+  const { adaptiveCameraLimit } = cloudflareSfuInternals;
+  const healthy = {
+    videoFramesDecoded: 0,
+    videoFramesDropped: 0,
+    videoDropPercent: 0,
+    videoDecodeMsPerFrame: 0,
+    videoFreezeCount: 0,
+    videoFreezeDurationMs: 0,
+  };
+  const pressure = {
+    ...healthy,
+    videoFramesDecoded: 100,
+    videoFramesDropped: 30,
+    videoDropPercent: 23,
+  };
+
+  assert.equal(adaptiveCameraLimit(9, 'poor', healthy), 4);
+  assert.equal(adaptiveCameraLimit(9, 'fair', healthy), 6);
+  assert.equal(adaptiveCameraLimit(9, 'good', pressure, 1), 9);
+  assert.equal(adaptiveCameraLimit(9, 'good', pressure, 2), 6);
+  assert.equal(adaptiveCameraLimit(3, 'good', healthy, 0, 29_999), 3);
+  assert.equal(adaptiveCameraLimit(3, 'good', healthy, 0, 30_000), 4);
 });

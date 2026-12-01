@@ -158,6 +158,23 @@ test('a call rings, connects, passes connection details between windows, and end
   assert.equal((await call('john', `/calls/${started.call.id}/join`, {})).status, 409);
 });
 
+test('SFU track mutations reject sessions not owned by the call participant', async () => {
+  const started = await start('john', 'mary@example.com');
+  const headers = { ...HEADERS, Cookie: cookies.john };
+  const sessionId = 'unknown-session';
+  const update = await fetch(`${BASE}/api/calls/${started.call.id}/sfu/${sessionId}/tracks/update`, {
+    method: 'PUT', headers,
+    body: JSON.stringify({ peerId: started.peerId, tracks: [{ location: 'remote', sessionId: 'publisher-session', trackName: 'camera', mid: '0' }] }),
+  });
+  const close = await fetch(`${BASE}/api/calls/${started.call.id}/sfu/${sessionId}/tracks/close`, {
+    method: 'PUT', headers,
+    body: JSON.stringify({ peerId: started.peerId, tracks: [{ mid: '0' }], force: true }),
+  });
+  assert.equal(update.status, 404);
+  assert.equal(close.status, 404);
+  await call('john', `/calls/${started.call.id}/leave`, { peerId: started.peerId });
+});
+
 test('nobody outside a call can see it, join it, or speak for someone in it', async () => {
   const started = await start('john', 'mary@example.com');
   const id = started.call.id;

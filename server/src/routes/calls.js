@@ -325,8 +325,7 @@ const createSfuHandlers = (findPeer) => ({
     const { call, peerId, peer } = findPeer(req);
     const media = sfuState(peer);
     const requested = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
-    // Cloudflare accepts up to 64 tracks in one request. A 12-person room can subscribe to every
-    // participant's audio, camera and occasional screen share without splitting SDP exchanges.
+    // Cloudflare accepts up to 64 tracks per request; larger rooms are split by the client.
     if (!requested.length || requested.length > 64) throw new HttpError(400, 'Choose SFU tracks');
     const local = requested.every((track) => track?.location === 'local');
     const remote = requested.every((track) => track?.location === 'remote');
@@ -357,6 +356,41 @@ const createSfuHandlers = (findPeer) => ({
         if (!outcomes[index]?.errorCode && outcomes[index]?.mid !== undefined) media.publisher.allocated.add(track.trackName);
       });
     }
+    res.json(result);
+  },
+
+  updateTracks: async (req, res) => {
+    const { call, peerId, peer } = findPeer(req);
+    const sessionId = ownedSfuSession(peer, req.params.sessionId, 'subscribe');
+    const requested = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
+    if (!requested.length || requested.length > 64) throw new HttpError(400, 'Choose SFU tracks');
+    const tracks = requested.map((track) => {
+      const mid = String(track?.mid ?? '');
+      if (!/^[a-zA-Z0-9_-]{1,32}$/.test(mid) || track?.location !== 'remote') {
+        throw new HttpError(400, 'Invalid remote SFU track update');
+      }
+      if (!publishedSfuTrack(call, peerId, track)) throw new HttpError(403, 'That SFU publication is not available in this call');
+      return { location: 'remote', sessionId: String(track.sessionId), trackName: String(track.trackName), mid };
+    });
+    const result = await cloudflareSfuRequest(`sessions/${sessionId}/tracks/update`, {
+      method: 'PUT', body: { tracks },
+    });
+    res.json(result);
+  },
+
+  closeTracks: async (req, res) => {
+    const { peer } = findPeer(req);
+    const sessionId = ownedSfuSession(peer, req.params.sessionId, 'subscribe');
+    const requested = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
+    if (!requested.length || requested.length > 64 || req.body?.force !== true) throw new HttpError(400, 'Invalid SFU track close request');
+    const tracks = requested.map((track) => {
+      const value = String(track?.mid ?? '');
+      if (!/^[a-zA-Z0-9_-]{1,32}$/.test(value)) throw new HttpError(400, 'Invalid SFU track identifier');
+      return { mid: value };
+    });
+    const result = await cloudflareSfuRequest(`sessions/${sessionId}/tracks/close`, {
+      method: 'PUT', body: { tracks, force: true },
+    });
     res.json(result);
   },
 
@@ -713,6 +747,8 @@ router.post('/:id/signal', (req, res) => {
 const memberSfu = createSfuHandlers(peerFor);
 router.post('/:id/sfu/session', memberSfu.create);
 router.post('/:id/sfu/:sessionId/tracks', memberSfu.tracks);
+router.put('/:id/sfu/:sessionId/tracks/update', memberSfu.updateTracks);
+router.put('/:id/sfu/:sessionId/tracks/close', memberSfu.closeTracks);
 router.post('/:id/sfu/:sessionId/renegotiate', memberSfu.renegotiate);
 router.post('/:id/sfu/:sessionId/ready', memberSfu.ready);
 
@@ -845,6 +881,8 @@ guestRouter.post('/:code/signal', (req, res) => {
 const guestSfu = createSfuHandlers(guestPeer);
 guestRouter.post('/:code/sfu/session', guestSfu.create);
 guestRouter.post('/:code/sfu/:sessionId/tracks', guestSfu.tracks);
+guestRouter.put('/:code/sfu/:sessionId/tracks/update', guestSfu.updateTracks);
+guestRouter.put('/:code/sfu/:sessionId/tracks/close', guestSfu.closeTracks);
 guestRouter.post('/:code/sfu/:sessionId/renegotiate', guestSfu.renegotiate);
 guestRouter.post('/:code/sfu/:sessionId/ready', guestSfu.ready);
 

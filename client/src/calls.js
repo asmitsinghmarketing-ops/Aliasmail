@@ -6,7 +6,9 @@
 // screen on or off only changes what goes into a channel, which needs no renegotiating and so can't
 // collide with what the other side is doing. Of each pair, one side (the larger id) starts things.
 import { api, LOGOUT_EVENT } from './api.js';
-import { createCloudflareSfu } from './cloudflareSfu.js';
+import {
+  createCloudflareSfu, mediaStatsDelta, MAX_REMOTE_CAMERAS, hasVideoPressure, adaptiveCameraLimit,
+} from './cloudflareSfu.js';
 import { notify as notifyLive, subscribe as subscribeLive } from './live.js';
 import { canNativeScreenShare, startNativeScreenShare } from './nativeScreenShare.js';
 
@@ -59,6 +61,9 @@ const IDLE = {
   chat: [], // in-call messages: { id, from, name, guest, text, at, pending?, failed? }
   unread: 0, // chat messages that came in while the chat wasn't open
   networkQuality: 'unknown', // unknown | good | fair | poor
+  mediaDiagnostics: null, // local WebRTC quality readings; never sent to the server
+  videoReceiveLimit: MAX_REMOTE_CAMERAS,
+  mediaUsage: null, // local WebRTC byte counters for this call; never sent to the server
 };
 
 let chatOpen = false;
@@ -95,6 +100,11 @@ let wakeLock = null;
 let sfu = null;
 let sfuMedia = new Map(); // peer id -> { audio, camera, screen }
 let sfuSources = new Map(); // peer id -> current publisher session id
+let sfuVideoPriority = [];
+let sfuVideoLimit = MAX_REMOTE_CAMERAS;
+let sfuVideoStressSamples = 0;
+let sfuVideoHealthySince = 0;
+let sfuVideoLastIncreaseAt = 0;
 let sfuProblemShown = false;
 let sfuNetwork = new WeakMap();
 let sfuRetryCount = 0;
@@ -110,23 +120,39 @@ const needsP2p = (peerId, call = state.call) => call?.media !== 'sfu'
   || call?.peers.find((peer) => peer.id === state.me)?.media === 'p2p'
   || call?.peers.find((peer) => peer.id === peerId)?.media === 'p2p';
 
-function receiveSfuTrack(peerId, name, track, sessionId) {
+function receiveSfuTrack(peerId, name, track, sessionId, options = {}) {
   if (sfuSources.get(peerId) !== sessionId) {
-    track.stop();
+    track?.stop();
     return;
   }
   const media = sfuMedia.get(peerId) || {};
+  if (!track) {
+    const previous = media[name];
+    delete media[name];
+    if (options.stopTrack !== false) previous?.getTracks().forEach((oldTrack) => oldTrack.stop());
+    if (Object.keys(media).length) sfuMedia.set(peerId, media);
+    else sfuMedia.delete(peerId);
+    publishPeers();
+    return;
+  }
   const stream = new MediaStream([track]);
   const previous = media[name];
   media[name] = stream;
   sfuMedia.set(peerId, media);
-  previous?.getTracks().forEach((oldTrack) => oldTrack.stop());
+  previous?.getTracks().filter((oldTrack) => oldTrack !== track).forEach((oldTrack) => oldTrack.stop());
   track.onended = () => {
     if (sfuMedia.get(peerId)?.[name] !== stream) return;
     delete media[name];
     publishPeers();
   };
   publishPeers();
+}
+
+export function setSfuVideoPriority(peerIds = []) {
+  sfuVideoPriority = [...new Set(peerIds.filter((id) => typeof id === 'string' && id && id !== state.me))];
+  if (state.phase === 'in-call' && sfu && state.call) {
+    sfu.sync(state.call, sfuVideoPriority, sfuVideoLimit).catch(() => {});
+  }
 }
 
 function reportSfuError(err) {
@@ -150,7 +176,7 @@ function reportSfuError(err) {
       sfuRetryTimer = null;
       if (state.phase !== 'in-call' || !usesSfu()) return;
       ensureSfu();
-      sfu?.sync(state.call).catch(() => {});
+      sfu?.sync(state.call, sfuVideoPriority, sfuVideoLimit).catch(() => {});
     }, wait);
     return;
   }
@@ -345,7 +371,7 @@ function stopDevices() {
 /** Teammates: signed-in requests under /calls/<id>, and the app's live connection. */
 const memberTransport = (callId) => ({
   guest: false,
-  post: (suffix, body) => api(`/calls/${callId}${suffix}`, { method: 'POST', body }),
+  post: (suffix, body, method = 'POST') => api(`/calls/${callId}${suffix}`, { method, body }),
   refresh: () => api(`/calls/${callId}`),
   // Dropped by the server (the phone slept, the network went): back in, as a new window.
   rejoin: (peerId) => api(`/calls/${callId}/rejoin`, { method: 'POST', body: { peerId } }),
@@ -367,8 +393,8 @@ export function guestTransport({ code, guestId, token, subscribe }) {
   const url = (suffix) => `/api/meet/${encodeURIComponent(code)}${suffix}`;
   return {
     guest: true,
-    async post(suffix, body) {
-      const res = await fetch(url(suffix), { method: 'POST', headers, credentials: 'same-origin', body: JSON.stringify(body || {}) });
+    async post(suffix, body, method = 'POST') {
+      const res = await fetch(url(suffix), { method, headers, credentials: 'same-origin', body: JSON.stringify(body || {}) });
       const data = res.headers.get('content-type')?.includes('json') ? await res.json() : null;
       if (!res.ok) throw Object.assign(new Error(data?.error || 'Something went wrong. Try again.'), { status: res.status });
       return data;
@@ -521,8 +547,10 @@ function prioritizeAudio(sender) {
  * alone because intelligible speech matters more than a sharp picture on a constrained network.
  */
 async function sampleConnection(connection) {
-  if (connection.pc.connectionState !== 'connected' || !connection.pc.getStats) return;
+  if (connection.pc.connectionState !== 'connected' || !connection.pc.getStats) return null;
   const reports = await connection.pc.getStats();
+  const media = mediaStatsDelta(reports, connection.mediaTotals);
+  connection.mediaTotals = media.totals;
   let pair = null;
   let received = 0;
   let lost = 0;
@@ -540,38 +568,146 @@ async function sampleConnection(connection) {
   const lostDelta = previous ? Math.max(0, lost - previous.lost) : 0;
   const loss = receivedDelta + lostDelta ? lostDelta / (receivedDelta + lostDelta) : 0;
   const rttMs = Math.round((Number(pair?.currentRoundTripTime) || 0) * 1000);
-  const quality = loss >= 0.08 || rttMs >= 600 ? 'poor' : loss >= 0.03 || rttMs >= 300 ? 'fair' : 'good';
-  connection.network = { quality, loss, rttMs };
+  const jitterMs = media.delta.jitterMs;
+  const quality = loss >= 0.08 || rttMs >= 600 || jitterMs >= 100
+    ? 'poor'
+    : loss >= 0.03 || rttMs >= 300 || jitterMs >= 50 ? 'fair' : 'good';
+  const localCandidate = pair?.localCandidateId ? reports.get(pair.localCandidateId) : null;
+  const remoteCandidate = pair?.remoteCandidateId ? reports.get(pair.remoteCandidateId) : null;
+  const route = localCandidate?.candidateType === 'relay' || remoteCandidate?.candidateType === 'relay'
+    ? 'relay'
+    : localCandidate || remoteCandidate ? 'direct' : 'unknown';
+  const protocol = localCandidate?.protocol || remoteCandidate?.protocol || 'unknown';
+  connection.network = { quality, loss, rttMs, jitterMs, route, protocol };
+  return {
+    ...media.delta,
+    quality,
+    loss,
+    rttMs,
+    route,
+    protocol,
+  };
+}
+
+function summarizeMediaDiagnostics(samples, networkQuality, videoReceiveLimit = MAX_REMOTE_CAMERAS) {
+  const active = samples.filter(Boolean);
+  const sum = (field) => active.reduce((total, sample) => total + (Number(sample[field]) || 0), 0);
+  const max = (field) => active.reduce((value, sample) => Math.max(value, Number(sample[field]) || 0), 0);
+  const inboundVideoSamples = active.filter((sample) => sample.videoFramesDecoded || sample.videoFramesDropped || sample.videoFps);
+  const outboundVideoSamples = active.filter((sample) => sample.sentVideoFps || sample.sentVideoWidth || sample.sentVideoHeight);
+  const chooseResolution = (items, widthField, heightField) => items.reduce((best, sample) => {
+    const width = Number(sample[widthField]) || 0;
+    const height = Number(sample[heightField]) || 0;
+    return width * height > best.width * best.height ? { width, height } : best;
+  }, { width: 0, height: 0 });
+  const decoded = sum('videoFramesDecoded');
+  const dropped = sum('videoFramesDropped');
+  const routes = [...new Set(active.map((sample) => sample.route).filter((route) => route && route !== 'unknown'))];
+  const protocols = [...new Set(active.map((sample) => sample.protocol).filter((protocol) => protocol && protocol !== 'unknown'))];
+  const inboundResolution = chooseResolution(inboundVideoSamples, 'videoWidth', 'videoHeight');
+  const outboundResolution = chooseResolution(outboundVideoSamples, 'sentVideoWidth', 'sentVideoHeight');
+  return {
+    networkQuality,
+    rttMs: max('rttMs'),
+    packetLossPercent: max('loss') * 100,
+    jitterMs: max('jitterMs'),
+    videoFps: inboundVideoSamples.length
+      ? inboundVideoSamples.reduce((total, sample) => total + (Number(sample.videoFps) || 0), 0) / inboundVideoSamples.length
+      : 0,
+    videoFramesDecoded: decoded,
+    videoFramesDropped: dropped,
+    videoDropPercent: decoded + dropped ? dropped * 100 / (decoded + dropped) : 0,
+    videoFreezeCount: sum('videoFreezeCount'),
+    videoFreezeDurationMs: sum('videoFreezeDurationMs'),
+    videoDecodeMsPerFrame: decoded ? sum('videoDecodeTimeMs') / decoded : 0,
+    videoWidth: inboundResolution.width,
+    videoHeight: inboundResolution.height,
+    sentVideoFps: max('sentVideoFps'),
+    sentVideoWidth: outboundResolution.width,
+    sentVideoHeight: outboundResolution.height,
+    qualityLimitationReason: active.find((sample) => sample.qualityLimitationReason)?.qualityLimitationReason || '',
+    route: routes.includes('relay') ? 'relay' : routes.length ? 'direct' : 'unknown',
+    protocol: protocols.length === 1 ? protocols[0] : protocols.length ? 'mixed' : 'unknown',
+    videoReceiveLimit,
+    maxVideoReceiveLimit: MAX_REMOTE_CAMERAS,
+  };
+}
+
+function updateSfuVideoLimit(quality, diagnostics, now = Date.now()) {
+  const pressured = hasVideoPressure(diagnostics);
+  sfuVideoStressSamples = pressured ? sfuVideoStressSamples + 1 : 0;
+  if (quality === 'good' && !pressured) {
+    if (!sfuVideoHealthySince) sfuVideoHealthySince = now;
+  } else sfuVideoHealthySince = 0;
+
+  const healthyForMs = sfuVideoHealthySince ? now - sfuVideoHealthySince : 0;
+  const nextLimit = adaptiveCameraLimit(sfuVideoLimit, quality, diagnostics, sfuVideoStressSamples, healthyForMs);
+  if (nextLimit > sfuVideoLimit && now - sfuVideoLastIncreaseAt < 15_000) return sfuVideoLimit;
+  if (nextLimit > sfuVideoLimit) sfuVideoLastIncreaseAt = now;
+  sfuVideoLimit = nextLimit;
+  return sfuVideoLimit;
+}
+
+function recordSfuUsage(holders, samples) {
+  if (!samples.some(Boolean)) return;
+  const previous = state.mediaUsage;
+  const add = (role, direction, kind) => holders.reduce((total, holder, index) => {
+    if (holder.role !== role) return total;
+    return total + (samples[index]?.[`${direction}${kind}Bytes`] || 0);
+  }, 0);
+  const now = Date.now();
+  set({
+    mediaUsage: {
+      transport: 'cloudflare-sfu',
+      startedAt: previous?.startedAt || now,
+      updatedAt: now,
+      receivedAudioBytes: (previous?.receivedAudioBytes || 0) + add('subscriber', 'received', 'Audio'),
+      receivedVideoBytes: (previous?.receivedVideoBytes || 0) + add('subscriber', 'received', 'Video'),
+      sentAudioBytes: (previous?.sentAudioBytes || 0) + add('publisher', 'sent', 'Audio'),
+      sentVideoBytes: (previous?.sentVideoBytes || 0) + add('publisher', 'sent', 'Video'),
+    },
+  });
 }
 
 async function sampleNetwork() {
   if (state.phase !== 'in-call') return;
   if (localUsesSfu()) {
-    const holders = (sfu?.peerConnections() || []).map((pc) => {
+    const holders = (sfu?.mediaConnections() || []).map(({ pc, role }) => {
       let holder = sfuNetwork.get(pc);
       if (!holder) {
-        holder = { pc };
+        holder = { pc, role };
         sfuNetwork.set(pc, holder);
       }
       return holder;
     });
-    await Promise.all(holders.map((holder) => sampleConnection(holder).catch(() => {})));
+    const samples = await Promise.all(holders.map((holder) => sampleConnection(holder).catch(() => null)));
+    recordSfuUsage(holders, samples);
     const qualities = holders.filter(({ pc }) => pc.connectionState === 'connected').map((holder) => holder.network?.quality || 'unknown');
     const networkQuality = qualities.includes('poor') ? 'poor' : qualities.includes('fair') ? 'fair' : qualities.includes('good') ? 'good' : 'unknown';
-    if (state.networkQuality !== networkQuality) set({ networkQuality });
-    await Promise.all([...connections.values()].map((connection) => sampleConnection(connection).catch(() => {})));
+    const previousVideoLimit = sfuVideoLimit;
+    const videoReceiveLimit = updateSfuVideoLimit(networkQuality, summarizeMediaDiagnostics(samples, networkQuality, sfuVideoLimit));
+    const mediaDiagnostics = summarizeMediaDiagnostics(samples, networkQuality, videoReceiveLimit);
+    if (state.networkQuality !== networkQuality || state.videoReceiveLimit !== videoReceiveLimit) {
+      set({ networkQuality, videoReceiveLimit, mediaDiagnostics });
+    } else {
+      set({ mediaDiagnostics });
+    }
+    if (sfu && state.call && videoReceiveLimit !== previousVideoLimit) {
+      sfu.sync(state.call, sfuVideoPriority, videoReceiveLimit).catch(() => {});
+    }
+    await Promise.all([...connections.values()].map((connection) => sampleConnection(connection).catch(() => null)));
     tuneSenders();
     publishPeers();
     return;
   }
-  await Promise.all([...connections.values()].map((connection) => sampleConnection(connection).catch(() => {})));
+  const samples = await Promise.all([...connections.values()].map((connection) => sampleConnection(connection).catch(() => null)));
   tuneSenders();
   const qualities = [...connections.values()]
     .filter((connection) => connection.pc.connectionState === 'connected')
     .map((connection) => connection.network?.quality || 'unknown');
   const networkQuality = qualities.includes('poor') ? 'poor' : qualities.includes('fair') ? 'fair' : qualities.includes('good') ? 'good' : 'unknown';
   publishPeers();
-  if (state.networkQuality !== networkQuality) set({ networkQuality });
+  set({ networkQuality, mediaDiagnostics: summarizeMediaDiagnostics(samples, networkQuality, sfuVideoLimit) });
 }
 
 function limitBitrate(sender, maxBitrate) {
@@ -834,7 +970,7 @@ function catchUp() {
   transport?.refresh?.().then(applyCall).catch(() => {});
   if (localUsesSfu() && !sfu) {
     ensureSfu();
-    sfu?.sync(state.call).catch(() => {});
+    sfu?.sync(state.call, sfuVideoPriority, sfuVideoLimit).catch(() => {});
   }
   for (const connection of connections.values()) {
     if (!['connected', 'new'].includes(connection.pc.connectionState)) recover(connection);
@@ -883,6 +1019,11 @@ function tearDown() {
   sfu = null;
   sfuMedia = new Map();
   sfuSources = new Map();
+  sfuVideoPriority = [];
+  sfuVideoLimit = MAX_REMOTE_CAMERAS;
+  sfuVideoStressSamples = 0;
+  sfuVideoHealthySince = 0;
+  sfuVideoLastIncreaseAt = 0;
   sfuProblemShown = false;
   sfuRetryCount = 0;
   clearTimeout(sfuRetryTimer);
@@ -935,7 +1076,7 @@ function applyCall(call, servers) {
     }
     if (localSfu) {
       ensureSfu();
-      sfu?.sync(call).catch(() => {});
+      sfu?.sync(call, sfuVideoPriority, sfuVideoLimit).catch(() => {});
     } else if (sfu) {
       sfu.close();
       sfu = null;
@@ -983,7 +1124,23 @@ function enter({ call, peerId, iceServers: servers }, notice, via, { muted = fal
   callRevision = -1;
   clearTimeout(endedTimer);
   const saved = savedDevices();
-  set({ phase: 'in-call', call, me: peerId, notice, muted, hand: false, recording: false, guest: transport.guest, startedAt: null, speakerDevice: saved.audiooutput || 'default', cameraDevice: saved.videoinput });
+  set({
+    phase: 'in-call',
+    call,
+    me: peerId,
+    notice,
+    muted,
+    hand: false,
+    recording: false,
+    guest: transport.guest,
+    startedAt: null,
+    mediaUsage: null,
+    mediaDiagnostics: null,
+    networkQuality: 'unknown',
+    videoReceiveLimit: sfuVideoLimit,
+    speakerDevice: saved.audiooutput || 'default',
+    cameraDevice: saved.videoinput,
+  });
   publishLocal();
   stopLive = transport.subscribe(onLive);
   listenForControl();

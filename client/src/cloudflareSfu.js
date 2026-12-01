@@ -2,6 +2,7 @@
 // operation; this module only exchanges SDP and media tracks through the call-scoped proxy routes.
 
 const TRACK_NAMES = ['audio', 'camera', 'screen'];
+export const MAX_REMOTE_CAMERAS = 9;
 // Cloudflare's SFU is ICE-lite: it learns this browser's address from the connectivity checks, so
 // offers and answers go out immediately instead of waiting for every candidate (TURN relays over
 // TCP/TLS can take seconds to gather, which used to add up to five seconds per negotiation).
@@ -48,6 +49,117 @@ const requireTracks = (result, expected, action) => {
   if (outcomes.length < expected || outcomes.some((track) => track?.mid === undefined)) throw new Error(`Cloudflare did not ${action} every media track`);
   return outcomes;
 };
+
+export function mediaStatsDelta(reports, previous = new Map()) {
+  const totals = new Map(previous);
+  const delta = {
+    receivedAudioBytes: 0,
+    receivedVideoBytes: 0,
+    sentAudioBytes: 0,
+    sentVideoBytes: 0,
+    videoFramesDecoded: 0,
+    videoFramesDropped: 0,
+    videoFreezeCount: 0,
+    videoFreezeDurationMs: 0,
+    videoDecodeTimeMs: 0,
+    videoFps: 0,
+    sentVideoFps: 0,
+    videoWidth: 0,
+    videoHeight: 0,
+    sentVideoWidth: 0,
+    sentVideoHeight: 0,
+    jitterMs: 0,
+    qualityLimitationReason: '',
+  };
+  const receiveFps = [];
+  for (const report of reports.values()) {
+    if (!['inbound-rtp', 'outbound-rtp'].includes(report.type) || report.isRemote) continue;
+    const kind = report.kind || report.mediaType;
+    if (kind !== 'audio' && kind !== 'video') continue;
+    if (!report.id) continue;
+    const key = String(report.id);
+    const old = previous.get(key);
+    const bytes = Number(report.type === 'inbound-rtp' ? report.bytesReceived : report.bytesSent);
+    const hasBytes = Number.isFinite(bytes) && bytes >= 0;
+    const next = {
+      ...old,
+      bytes: hasBytes ? bytes : old?.bytes,
+      type: report.type,
+      kind,
+      timestamp: Number.isFinite(Number(report.timestamp)) ? Number(report.timestamp) : old?.timestamp,
+    };
+    const counterDelta = (field) => {
+      const current = Number(report[field]);
+      if (!Number.isFinite(current) || current < 0) return 0;
+      const before = Number(old?.[field]);
+      return Number.isFinite(before) && current >= before ? current - before : current;
+    };
+    for (const field of ['framesDecoded', 'framesDropped', 'freezeCount', 'totalFreezesDuration', 'totalDecodeTime', 'jitterBufferEmittedCount', 'jitterBufferDelay']) {
+      const value = Number(report[field]);
+      if (Number.isFinite(value) && value >= 0) next[field] = value;
+    }
+    totals.set(key, next);
+    if (hasBytes) {
+      const amount = old?.type === report.type && old.kind === kind && Number.isFinite(old.bytes)
+        ? Math.max(0, bytes - old.bytes)
+        : bytes;
+      const direction = report.type === 'inbound-rtp' ? 'received' : 'sent';
+      delta[`${direction}${kind[0].toUpperCase()}${kind.slice(1)}Bytes`] += amount;
+    }
+    if (kind !== 'video') continue;
+
+    const width = Number(report.frameWidth) || 0;
+    const height = Number(report.frameHeight) || 0;
+    if (report.type === 'inbound-rtp') {
+      const decoded = counterDelta('framesDecoded');
+      const dropped = counterDelta('framesDropped');
+      delta.videoFramesDecoded += decoded;
+      delta.videoFramesDropped += dropped;
+      delta.videoFreezeCount += counterDelta('freezeCount');
+      delta.videoFreezeDurationMs += counterDelta('totalFreezesDuration') * 1000;
+      delta.videoDecodeTimeMs += counterDelta('totalDecodeTime') * 1000;
+      delta.videoWidth = Math.max(delta.videoWidth, width);
+      delta.videoHeight = Math.max(delta.videoHeight, height);
+      if (Number(report.jitter) >= 0) delta.jitterMs = Math.max(delta.jitterMs, Number(report.jitter) * 1000);
+      const emitted = counterDelta('jitterBufferEmittedCount');
+      const bufferDelay = counterDelta('jitterBufferDelay');
+      if (emitted > 0) delta.jitterMs = Math.max(delta.jitterMs, bufferDelay / emitted * 1000);
+      const elapsedMs = Number(report.timestamp) - Number(old?.timestamp);
+      const fps = Number(report.framesPerSecond);
+      if (Number.isFinite(fps) && fps >= 0) receiveFps.push(fps);
+      else if (elapsedMs > 0 && decoded > 0) receiveFps.push(decoded * 1000 / elapsedMs);
+    } else {
+      delta.sentVideoFps = Math.max(delta.sentVideoFps, Number(report.framesPerSecond) || 0);
+      delta.sentVideoWidth = Math.max(delta.sentVideoWidth, width);
+      delta.sentVideoHeight = Math.max(delta.sentVideoHeight, height);
+      const reason = report.qualityLimitationReason;
+      if (reason && reason !== 'none') delta.qualityLimitationReason = String(reason);
+    }
+  }
+  if (receiveFps.length) delta.videoFps = receiveFps.reduce((sum, fps) => sum + fps, 0) / receiveFps.length;
+  return { totals, delta };
+}
+
+export function hasVideoPressure(diagnostics) {
+  const enoughFrames = diagnostics.videoFramesDecoded + diagnostics.videoFramesDropped >= 30;
+  return (enoughFrames && diagnostics.videoDropPercent >= 20)
+    || (diagnostics.videoFramesDecoded >= 30 && diagnostics.videoDecodeMsPerFrame >= 25)
+    || diagnostics.videoFreezeCount > 0
+    || diagnostics.videoFreezeDurationMs >= 1_000;
+}
+
+export function adaptiveCameraLimit(current, quality, diagnostics, stressSamples = 0, healthyForMs = 0) {
+  const limit = Math.max(3, Math.min(MAX_REMOTE_CAMERAS, Math.floor(current)));
+  if (quality === 'poor') return Math.min(limit, 4);
+  if (hasVideoPressure(diagnostics)) {
+    return stressSamples >= 2 || diagnostics.videoFreezeCount > 0 || diagnostics.videoFreezeDurationMs >= 1_000
+      ? Math.max(3, limit - 3)
+      : limit;
+  }
+  if (quality === 'fair') return Math.min(limit, 6);
+  if (quality === 'good' && healthyForMs >= 30_000) return Math.min(MAX_REMOTE_CAMERAS, limit + 1);
+  return limit;
+}
 
 // Bound each publication so larger rooms remain usable on ordinary connections and do not burn
 // through Cloudflare's egress allowance with twelve independent full-bitrate 720p feeds.
@@ -177,22 +289,115 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
     return value;
   }
 
-  async function subscribe(call) {
+  function selectedCameras(call, priorityIds, maxCameras = MAX_REMOTE_CAMERAS) {
+    const cameras = (call?.peers || []).filter((peer) => peer.id !== peerId
+      && peer.media !== 'p2p' && peer.camera && peer.sfu?.sessionId
+      && (peer.sfu.tracks || []).includes('camera'));
+    const byId = new Map(cameras.map((peer) => [peer.id, peer]));
+    const ordered = [...new Set([
+      ...(priorityIds || []).map((id) => byId.get(id)).filter(Boolean),
+      ...cameras,
+    ])];
+    const limit = Math.max(0, Math.min(MAX_REMOTE_CAMERAS, Math.floor(Number(maxCameras) || 0)));
+    return ordered.slice(0, limit).map((peer) => ({
+      key: `${peer.sfu.sessionId}:camera`, peerId: peer.id, name: 'camera', sessionId: peer.sfu.sessionId,
+    }));
+  }
+
+  async function closeRemote(receiving, items) {
+    for (let start = 0; start < items.length; start += 64) {
+      const batch = items.slice(start, start + 64);
+      const result = await post(`/sfu/${encodeURIComponent(receiving.sessionId)}/tracks/close`, {
+        peerId,
+        tracks: batch.map(([mid]) => ({ mid })),
+        force: true,
+      }, 'PUT');
+      if (closed || subscriber !== receiving) return;
+      const outcomes = Array.isArray(result?.tracks) ? result.tracks : [];
+      if (outcomes.length < batch.length) throw new Error('Cloudflare did not close every unused media track');
+      outcomes.forEach((outcome, index) => {
+        if (outcome?.errorCode && outcome.errorCode !== 'close_track_error') {
+          throw new Error(outcome.errorDescription || 'Cloudflare could not close an unused media track');
+        }
+        const [mid] = batch[index];
+        if (!outcome?.errorCode && String(outcome?.mid) !== mid) throw new Error('Cloudflare closed an unexpected media track');
+        const item = receiving.mids.get(mid);
+        if (!item) return;
+        onMedia?.(item.peerId, item.name, null, item.sessionId);
+        receiving.mids.delete(mid);
+        receiving.subscriptions.delete(item.key);
+      });
+    }
+  }
+
+  async function subscribe(call, priorityIds = [], maxCameras = MAX_REMOTE_CAMERAS) {
     if (closed) return;
     const wanted = [];
     for (const peer of call?.peers || []) {
-      if (peer.id === peerId || !peer.sfu?.sessionId) continue;
-      for (const raw of peer.sfu.tracks || []) {
-        const name = trackName(raw);
-        if (!name) continue;
-        const key = `${peer.sfu.sessionId}:${name}`;
-        if (!subscriber?.subscriptions.has(key)) wanted.push({ key, peerId: peer.id, name, sessionId: peer.sfu.sessionId });
+      if (peer.id === peerId || peer.media === 'p2p' || !peer.sfu?.sessionId) continue;
+      if ((peer.sfu.tracks || []).includes('audio')) {
+        wanted.push({ key: `${peer.sfu.sessionId}:audio`, peerId: peer.id, name: 'audio', sessionId: peer.sfu.sessionId });
+      }
+      if (peer.sharing && (peer.sfu.tracks || []).includes('screen')) {
+        wanted.push({ key: `${peer.sfu.sessionId}:screen`, peerId: peer.id, name: 'screen', sessionId: peer.sfu.sessionId });
       }
     }
-    if (!wanted.length) return;
-    const receiving = await ensureSubscriber();
+    wanted.push(...selectedCameras(call, priorityIds, maxCameras));
+    const desired = new Map(wanted.map((item) => [item.key, item]));
+    let receiving = subscriber;
+    if (!receiving && wanted.length) receiving = await ensureSubscriber();
+    if (!receiving) return;
     if (closed || subscriber !== receiving) return;
-    const fresh = wanted.filter(({ key }) => !receiving.subscriptions.has(key));
+
+    const stale = [...receiving.mids.entries()].filter(([, item]) => !desired.has(item.key));
+    const reusableCameras = stale.filter(([, item]) => item.name === 'camera');
+    const replacements = [...desired.values()].filter((item) => item.name === 'camera'
+      && !receiving.subscriptions.has(item.key)).slice(0, reusableCameras.length);
+    const reusedMids = new Set();
+    for (let start = 0; start < replacements.length; start += 64) {
+      const batch = replacements.slice(start, start + 64);
+      const slots = reusableCameras.slice(start, start + batch.length);
+      let result;
+      try {
+        result = await post(`/sfu/${encodeURIComponent(receiving.sessionId)}/tracks/update`, {
+          peerId,
+          tracks: batch.map((item, index) => ({
+            location: 'remote', sessionId: item.sessionId, trackName: item.name, mid: slots[index][0],
+          })),
+        }, 'PUT');
+      } catch (err) {
+        if (err?.status === 403) continue;
+        throw err;
+      }
+      if (closed || subscriber !== receiving) return;
+      const outcomes = Array.isArray(result?.tracks) ? result.tracks : [];
+      if (outcomes.length < batch.length) throw new Error('Cloudflare did not update every selected camera');
+      outcomes.forEach((outcome, index) => {
+        if (outcome?.errorCode || String(outcome?.mid) !== slots[index][0]) {
+          throw new Error(outcome?.errorDescription || 'Cloudflare could not update a selected camera');
+        }
+        const [mid] = slots[index];
+        reusedMids.add(mid);
+        const previous = receiving.mids.get(mid);
+        if (previous) {
+          receiving.subscriptions.delete(previous.key);
+          onMedia?.(previous.peerId, previous.name, null, previous.sessionId, { stopTrack: false });
+        }
+        receiving.mids.set(mid, batch[index]);
+        receiving.subscriptions.add(batch[index].key);
+        const receiverTrack = receiving.pc.getTransceivers?.()
+          .find((transceiver) => transceiver.mid === mid)?.receiver?.track;
+        if (receiverTrack) {
+          const current = receiving.mids.get(mid);
+          onMedia?.(current.peerId, current.name, receiverTrack, current.sessionId);
+        }
+      });
+    }
+
+    await closeRemote(receiving, stale.filter(([mid]) => !reusedMids.has(mid)));
+    if (closed || subscriber !== receiving) return;
+
+    const fresh = [...desired.values()].filter(({ key }) => !receiving.subscriptions.has(key));
     if (!fresh.length) return;
     let successful = 0;
     const BATCH_SIZE = 64;
@@ -244,12 +449,18 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
       publishWork = publishWork.catch(() => {}).then(() => addPublication(name, mediaTrack)).catch(fail);
       return publishWork;
     },
-    sync(call) {
-      subscribeWork = subscribeWork.catch(() => {}).then(() => subscribe(call)).catch(fail);
+    sync(call, priorityIds = [], maxCameras = MAX_REMOTE_CAMERAS) {
+      subscribeWork = subscribeWork.catch(() => {}).then(() => subscribe(call, priorityIds, maxCameras)).catch(fail);
       return subscribeWork;
     },
     peerConnections() {
       return [publisher?.pc, subscriber?.pc].filter(Boolean);
+    },
+    mediaConnections() {
+      return [
+        { pc: publisher?.pc, role: 'publisher' },
+        { pc: subscriber?.pc, role: 'subscriber' },
+      ].filter(({ pc }) => pc);
     },
     close() {
       closed = true;
@@ -260,4 +471,7 @@ export function createCloudflareSfu({ post, peerId, iceServers = [], onCall, onM
   };
 }
 
-export const cloudflareSfuInternals = { waitForIce, waitForConnection, trackName, sendEncodings };
+export const cloudflareSfuInternals = {
+  waitForIce, waitForConnection, trackName, sendEncodings, MAX_REMOTE_CAMERAS,
+  mediaStatsDelta, hasVideoPressure, adaptiveCameraLimit,
+};
