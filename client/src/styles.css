@@ -4072,3 +4072,300 @@ html.native-android .settings-page .settings-foot {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
+
+/* =====================================================================================
+   Chat window (/chat): the same chats as the notes panel, filling their own window, with
+   gentle motion (chats fade in, new messages rise in, a typing bubble) and full keyboard use.
+   ===================================================================================== */
+.chat-window { position: fixed; inset: 0; display: flex; background: #f5f6f8; }
+.notes-panel.notes-page { position: relative; inset: auto; z-index: auto; flex: 1; width: 100%; height: 100%; border: 0; box-shadow: none; animation: none; }
+.notes-panel.notes-page.wide .notes-side { width: clamp(280px, 30vw, 360px); }
+.notes-page .notes-head { min-height: 60px; }
+.notes-page .notes-list { padding: 18px clamp(16px, 4vw, 48px) 20px; }
+.notes-page .note, .notes-page .note.mine, .notes-page .note.theirs { max-width: min(72%, 640px); }
+.notes-page .notes-compose { padding: 10px clamp(16px, 4vw, 48px) max(14px, var(--safe-bottom)); }
+
+.notes-chat { flex: 1; min-height: 0; display: flex; flex-direction: column; animation: chat-in .26s var(--ease-out) both; }
+@keyframes chat-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.notes-panel:not(.wide) .notes-chat { animation-name: chat-slide; }
+@keyframes chat-slide { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: none; } }
+
+.note-wrap.fresh { animation: note-in .32s var(--ease-out) both; }
+.note-wrap.fresh.mine { transform-origin: bottom right; }
+.note-wrap.fresh.theirs { transform-origin: bottom left; }
+@keyframes note-in { from { opacity: 0; transform: translateY(10px) scale(.97); } to { opacity: 1; transform: none; } }
+
+.notes-thread { transition: background-color .16s ease, box-shadow .16s ease, transform .16s ease; }
+.notes-thread:active { transform: scale(.985); }
+.notes-thread.active::before { animation: thread-bar .22s var(--ease-out) both; }
+@keyframes thread-bar { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+.notes-badge { animation: badge-pop .3s var(--ease-out) both; }
+@keyframes badge-pop { from { transform: scale(.4); opacity: 0; } to { transform: none; opacity: 1; } }
+.notes-tabs button.on::after { animation: tab-line .2s var(--ease-out) both; }
+@keyframes tab-line { from { transform: scaleX(.3); opacity: 0; } to { transform: none; opacity: 1; } }
+.notes-send { transition: transform .15s ease, background-color .15s ease, opacity .15s ease; }
+.notes-send:not(:disabled):hover { transform: translateY(-1px); }
+.notes-send:not(:disabled):active { transform: scale(.92); }
+
+.note-typing-bubble { display: inline-flex; gap: 4px; padding: 12px 15px; border-radius: 18px; border-top-left-radius: 8px; background: #fff; box-shadow: 0 1px 2px rgb(16 24 40 / 5%), 0 6px 18px rgb(16 24 40 / 5%); }
+.note-typing-bubble span { width: 7px; height: 7px; border-radius: 50%; background: #8a909a; animation: typing-dot 1.2s infinite ease-in-out; }
+.note-typing-bubble span:nth-child(2) { animation-delay: .15s; }
+.note-typing-bubble span:nth-child(3) { animation-delay: .3s; }
+@keyframes typing-dot { 0%, 60%, 100% { transform: translateY(0); opacity: .45; } 30% { transform: translateY(-4px); opacity: 1; } }
+
+/* Accessibility: visible keyboard focus everywhere, actions reachable without a mouse, readable
+   secondary text, and no motion for people who asked their system for less. */
+.notes-panel :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.notes-thread:focus-visible { outline-offset: -2px; }
+.note:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.note:focus-within .note-actions { display: flex; }
+.notes-panel .muted, .notes-panel .small.muted, .note-head, .note-time, .notes-tab-empty, .notes-file-row .notes-pick-text small { color: #5c626b; }
+.note-time, .note.mine .note-time { color: #646a73; }
+.notes-tabs button { color: #4f555e; }
+.notes-filters button { color: #4f555e; }
+@media (forced-colors: active) {
+  .notes-thread.active, .notes-tabs button.on, .notes-filters button.on { outline: 2px solid Highlight; }
+  .note { border: 1px solid CanvasText; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .notes-chat, .note-wrap.fresh, .notes-badge, .notes-thread.active::before, .notes-tabs button.on::after { animation: none !important; }
+  .note-typing-bubble span { animation: none; opacity: .7; }
+  .notes-thread, .notes-send { transition: none; }
+}
+.chat-window-message { margin: auto; display: grid; justify-items: center; gap: 12px; padding: 32px; text-align: center; }
+.chat-window-message strong { font-size: 18px; }
+
+/* ---------------- Chat window: soft look ----------------
+   Rounder shapes, airy spacing, tints instead of hard lines, gentle layered shadows, and one
+   easing curve for every movement so the whole window feels calm. */
+.chat-window {
+  --soft-ease: cubic-bezier(.22, 1, .36, 1);
+  --soft-bg: #f4f5fa;
+  --soft-card: #ffffff;
+  --soft-line: #eceef4;
+  --soft-tint: color-mix(in srgb, var(--brand) 9%, #fff);
+  --soft-tint-strong: color-mix(in srgb, var(--brand) 15%, #fff);
+  --soft-shadow: 0 1px 2px rgb(16 24 40 / 4%), 0 6px 18px rgb(16 24 40 / 5%);
+  --soft-shadow-lift: 0 2px 4px rgb(16 24 40 / 5%), 0 12px 28px rgb(16 24 40 / 9%);
+  background: var(--soft-bg);
+}
+.notes-page, .notes-page .notes-list, .notes-page .notes-compose { background: var(--soft-bg); }
+
+/* Sidebar: a white sheet floating on the soft background */
+.notes-page.wide .notes-side { margin: 12px 0 12px 12px; border: 0; border-radius: 22px; background: var(--soft-card); box-shadow: var(--soft-shadow); overflow: hidden; }
+.notes-page.wide .notes-side .notes-tools { background: var(--soft-card); }
+.notes-page .notes-head { border-bottom: 0; background: transparent; }
+.notes-page .notes-side-head { padding-left: 20px; }
+.notes-page .notes-title strong { font-size: 22px; }
+.notes-page .notes-head .icon-btn { border-radius: 14px; transition: background-color .25s var(--soft-ease), transform .25s var(--soft-ease); }
+.notes-page .notes-head .icon-btn:hover { background: var(--soft-tint); transform: translateY(-1px); }
+.notes-page .notes-search { height: 42px; border-radius: 14px; background: var(--soft-bg); transition: box-shadow .25s var(--soft-ease), background-color .25s var(--soft-ease); }
+.notes-page .notes-search:focus-within { background: #fff; box-shadow: 0 0 0 3px var(--soft-tint-strong); }
+.notes-page .notes-filters button { height: 32px; border: 0; border-radius: 99px; background: var(--soft-bg); transition: background-color .25s var(--soft-ease), color .25s var(--soft-ease); }
+.notes-page .notes-filters button.on { background: var(--soft-tint-strong); color: var(--brand-dark); }
+
+/* Chat rows: soft pills; the open one is gently tinted, no hard bar */
+.notes-page .notes-thread { margin: 2px 0; padding: 10px 12px; border-radius: 16px; transition: background-color .3s var(--soft-ease), transform .3s var(--soft-ease), box-shadow .3s var(--soft-ease); }
+.notes-page .notes-thread:hover { background: var(--soft-bg); transform: translateX(2px); }
+.notes-page .notes-thread.active { background: var(--soft-tint); box-shadow: none; }
+.notes-page .notes-thread.active::before { display: none; }
+.notes-page .notes-thread.unread { background: transparent; }
+.notes-page .notes-thread.unread:hover { background: var(--soft-bg); }
+.notes-page .notes-thread .avatar, .notes-page .notes-thread .group-avatar { width: 44px; height: 44px; }
+.notes-page .notes-badge { box-shadow: 0 2px 6px color-mix(in srgb, var(--brand) 35%, transparent); }
+.notes-page .notes-threads.intro .notes-thread { animation: soft-rise .45s var(--soft-ease) both; }
+.notes-page .notes-threads.intro .notes-thread:nth-child(2) { animation-delay: .03s; }
+.notes-page .notes-threads.intro .notes-thread:nth-child(3) { animation-delay: .06s; }
+.notes-page .notes-threads.intro .notes-thread:nth-child(4) { animation-delay: .09s; }
+.notes-page .notes-threads.intro .notes-thread:nth-child(5) { animation-delay: .12s; }
+.notes-page .notes-threads.intro .notes-thread:nth-child(6) { animation-delay: .15s; }
+.notes-page .notes-threads.intro .notes-thread:nth-child(n+7) { animation-delay: .18s; }
+@keyframes soft-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+/* Conversation: header and tabs float on the background; tabs are a soft segmented pill */
+.notes-page .notes-main { min-width: 0; }
+.notes-page .notes-main > .notes-head { padding: 12px clamp(16px, 4vw, 48px) 6px; }
+.notes-page .notes-tabs { align-self: flex-start; gap: 2px; margin: 4px clamp(16px, 4vw, 48px) 0; padding: 4px; border: 0; border-radius: 14px; background: #e9ebf3; }
+.notes-page .notes-tabs button { height: 32px; padding: 0 14px; border-radius: 10px; transition: background-color .3s var(--soft-ease), color .3s var(--soft-ease), box-shadow .3s var(--soft-ease); }
+.notes-page .notes-tabs button.on { background: #fff; color: var(--brand-dark); box-shadow: 0 1px 3px rgb(16 24 40 / 10%); }
+.notes-page .notes-tabs button.on::after { display: none; }
+.notes-page .note-day span { border: 0; background: #e9ebf3; color: #5c626b; }
+.notes-page .note-day::before, .notes-page .note-day::after { opacity: .5; }
+
+/* Bubbles: round, with a soft tail corner and layered shadow; mine in a gentle brand wash */
+.notes-page .note, .notes-page .note.mine, .notes-page .note.theirs { padding: 9px 14px 10px; border-radius: 20px; box-shadow: var(--soft-shadow); transition: box-shadow .3s var(--soft-ease), transform .3s var(--soft-ease); }
+.notes-page .note.theirs { background: var(--soft-card); border-top-left-radius: 8px; }
+.notes-page .note.mine { background: linear-gradient(135deg, var(--soft-tint-strong), var(--soft-tint)); border-top-right-radius: 8px; }
+.notes-page .note-wrap.follows .note.theirs { border-top-left-radius: 20px; }
+.notes-page .note-wrap.follows .note.mine { border-top-right-radius: 20px; }
+.notes-page .note:hover, .notes-page .note.picked { box-shadow: var(--soft-shadow-lift); transform: translateY(-1px); }
+.notes-page .note-avatar .avatar { width: 34px; height: 34px; }
+.notes-page .note-actions { border: 0; border-radius: 16px; box-shadow: var(--soft-shadow-lift); animation: soft-pop .22s var(--soft-ease) both; }
+@keyframes soft-pop { from { opacity: 0; transform: translateY(4px) scale(.96); } to { opacity: 1; transform: none; } }
+.notes-page .note-reactions button { border-radius: 99px; transition: transform .25s var(--soft-ease), background-color .25s var(--soft-ease); }
+.notes-page .note-reactions button:hover { transform: scale(1.08); }
+.notes-page .note-wrap.fresh { animation: soft-in .45s var(--soft-ease) both; }
+@keyframes soft-in { from { opacity: 0; transform: translateY(14px) scale(.96); filter: blur(2px); } to { opacity: 1; transform: none; filter: none; } }
+.notes-page .notes-chat { animation: soft-chat .38s var(--soft-ease) both; }
+@keyframes soft-chat { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+.notes-page:not(.wide) .notes-chat { animation-name: soft-slide; }
+@keyframes soft-slide { from { opacity: 0; transform: translateX(28px); } to { opacity: 1; transform: none; } }
+.notes-page .notes-pick-chat .notes-pick-icon { border-radius: 28px; box-shadow: var(--soft-shadow); animation: soft-float 4s ease-in-out infinite; }
+@keyframes soft-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-5px); } }
+
+/* Composer: a soft rounded card that glows gently when you type */
+.notes-page .notes-compose-row { border: 0; border-radius: 22px; box-shadow: var(--soft-shadow); transition: box-shadow .3s var(--soft-ease); }
+.notes-page .notes-compose-row:focus-within { box-shadow: var(--soft-shadow), 0 0 0 3px var(--soft-tint-strong); }
+.notes-page .notes-compose-row > .notes-send { width: 40px; height: 40px; border-radius: 50%; box-shadow: 0 4px 12px color-mix(in srgb, var(--brand) 30%, transparent); }
+.notes-page .notes-compose-row > .notes-send:disabled { box-shadow: none; }
+.notes-page .notes-compose-row .icon-btn { border-radius: 12px; transition: background-color .25s var(--soft-ease); }
+.notes-page .notes-replying, .notes-page .notes-priority-chip { border-radius: 14px; animation: soft-rise .3s var(--soft-ease) both; }
+
+@media (prefers-reduced-motion: reduce) {
+  .notes-page .notes-threads .notes-thread, .notes-page .note-wrap.fresh, .notes-page .notes-chat, .notes-page .note-actions,
+  .notes-page .notes-replying, .notes-page .notes-priority-chip, .notes-page .notes-pick-chat .notes-pick-icon { animation: none !important; }
+  .notes-page .note, .notes-page .notes-thread, .notes-page .note:hover, .notes-page .notes-thread:hover { transition: none; transform: none; }
+}
+
+/* Chat window: the message menu (reactions, reply, forward…) as one slim pill resting on the
+   bubble's top corner. It fades in after a short hover (no flicker while the mouse passes over
+   messages), leaves quickly, and never pops up under the pointer right after sending. */
+.notes-page .note-actions {
+  display: flex; flex-wrap: nowrap; max-width: none; white-space: nowrap; gap: 1px;
+  top: -20px; bottom: auto; padding: 3px; border: 0; border-radius: 99px;
+  background: rgb(255 255 255 / 96%); box-shadow: 0 1px 2px rgb(16 24 40 / 6%), 0 8px 24px rgb(16 24 40 / 12%);
+  backdrop-filter: blur(8px);
+  opacity: 0; visibility: hidden; pointer-events: none; transform: translateY(6px) scale(.96);
+  transition: opacity .16s ease, transform .2s var(--soft-ease), visibility 0s linear .2s;
+  animation: none;
+}
+.notes-page .note.mine .note-actions { right: 10px; left: auto; transform-origin: bottom right; }
+.notes-page .note.theirs .note-actions { left: 10px; right: auto; transform-origin: bottom left; }
+@media (hover: hover) {
+  .notes-page .note:hover .note-actions {
+    opacity: 1; visibility: visible; pointer-events: auto; transform: none;
+    transition: opacity .22s ease .28s, transform .32s var(--soft-ease) .28s, visibility 0s linear .28s;
+  }
+}
+.notes-page .note.picked .note-actions, .notes-page .note:focus-within .note-actions {
+  opacity: 1; visibility: visible; pointer-events: auto; transform: none;
+  transition: opacity .18s ease, transform .26s var(--soft-ease), visibility 0s;
+}
+.notes-page .note.quiet .note-actions { opacity: 0 !important; visibility: hidden !important; pointer-events: none !important; }
+.notes-page .note-actions-sep { flex-basis: auto; width: 1px; height: 18px; margin: 0 4px; background: #e6e8ef; }
+.notes-page .note-actions button { width: 30px; height: 30px; border-radius: 50%; font-size: 16px; color: #5c626b; transition: transform .22s var(--soft-ease), background-color .2s ease, color .2s ease; }
+.notes-page .note-actions button:hover { background: var(--soft-tint); color: var(--brand-dark); transform: translateY(-2px) scale(1.15); }
+.notes-page .note-actions button.danger:hover { background: #fdecec; color: #c92a2a; }
+.notes-page .note-actions button.on { background: var(--soft-tint-strong); }
+/* Room above each bubble for the menu, so it never covers the message before it. */
+.notes-page .note-wrap { margin-top: 18px; }
+.notes-page .note-wrap.follows { margin-top: 6px; }
+@media (prefers-reduced-motion: reduce) {
+  .notes-page .note-actions, .notes-page .note:hover .note-actions { transition: none; transform: none; }
+}
+
+/* Typing: a bubble with the typer's face that grows in and shrinks away (no jump in the list), and
+   small waving dots beside "Mary is typing" in the header and the chat list. */
+.note-typing { display: grid; grid-template-rows: 0fr; opacity: 0; transform: translateY(6px); transition: grid-template-rows .35s cubic-bezier(.22, 1, .36, 1), opacity .25s ease, transform .35s cubic-bezier(.22, 1, .36, 1); }
+.note-typing.on { grid-template-rows: 1fr; opacity: 1; transform: none; }
+.note-typing-inner { min-height: 0; overflow: hidden; display: flex; align-items: flex-end; gap: 10px; padding-top: 14px; }
+.note-typing-inner .avatar { flex: none; width: 34px; height: 34px; font-size: 13px; }
+.note-typing-more { align-self: center; color: #5c626b; font-size: 12px; font-weight: 600; }
+.note-typing-bubble span { width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--brand) 55%, #9aa0a6); animation: typing-wave 1.3s infinite cubic-bezier(.45, 0, .55, 1); }
+.note-typing-bubble span:nth-child(2) { animation-delay: .16s; }
+.note-typing-bubble span:nth-child(3) { animation-delay: .32s; }
+@keyframes typing-wave { 0%, 60%, 100% { transform: translateY(0); opacity: .4; } 30% { transform: translateY(-5px); opacity: 1; } }
+.notes-typing { display: inline-flex; align-items: center; gap: 6px; color: var(--brand-dark); font-style: normal; font-weight: 600; }
+.typing-dots { display: inline-flex; align-items: center; gap: 3px; height: 12px; }
+.typing-dots i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: typing-wave 1.3s infinite cubic-bezier(.45, 0, .55, 1); }
+.typing-dots i:nth-child(2) { animation-delay: .16s; }
+.typing-dots i:nth-child(3) { animation-delay: .32s; }
+@media (prefers-reduced-motion: reduce) {
+  .note-typing { transition: none; transform: none; }
+  .note-typing-bubble span, .typing-dots i { animation: none; opacity: .7; }
+}
+
+/* More motion: reactions and badges pop, the send arrow flies off and returns, Files/Pinned
+   contents rise in, and pressed things give a little. */
+.note-reactions button { animation: react-pop .38s cubic-bezier(.34, 1.56, .64, 1) both; }
+@keyframes react-pop { 0% { transform: scale(.5); opacity: 0; } 100% { transform: none; opacity: 1; } }
+.notes-badge { animation: badge-bump .42s cubic-bezier(.34, 1.56, .64, 1) both; }
+@keyframes badge-bump { 0% { transform: scale(.5); opacity: 0; } 60% { transform: scale(1.18); opacity: 1; } 100% { transform: none; } }
+.notes-send-arrow { animation: send-fly .5s cubic-bezier(.22, 1, .36, 1) both; }
+@keyframes send-fly {
+  0% { transform: none; opacity: 1; }
+  40% { transform: translate(14px, -14px) rotate(-12deg) scale(.8); opacity: 0; }
+  41% { transform: translate(-12px, 12px) scale(.8); opacity: 0; }
+  100% { transform: none; opacity: 1; }
+}
+.notes-side-tab > * { animation: soft-rise .4s cubic-bezier(.22, 1, .36, 1) both; }
+.notes-side-tab > :nth-child(2) { animation-delay: .04s; }
+.notes-side-tab > :nth-child(3) { animation-delay: .08s; }
+.notes-side-tab > :nth-child(n+4) { animation-delay: .12s; }
+.note-day { animation: soft-fade .5s ease both; }
+@keyframes soft-fade { from { opacity: 0; } to { opacity: 1; } }
+.notes-filters button:active, .notes-tabs button:active, .note-reactions button:active { transform: scale(.94); }
+.notes-filters button, .notes-tabs button { transition: transform .2s cubic-bezier(.22, 1, .36, 1), background-color .25s ease, color .25s ease, box-shadow .25s ease; }
+.notes-pinned { animation: soft-rise .4s cubic-bezier(.22, 1, .36, 1) both; }
+.notes-forward-card { animation: soft-pop .3s cubic-bezier(.22, 1, .36, 1) both; }
+@keyframes soft-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes soft-pop { from { opacity: 0; transform: translateY(4px) scale(.96); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .note-reactions button, .notes-badge, .notes-send-arrow, .notes-side-tab > *, .note-day, .notes-pinned, .notes-forward-card { animation: none !important; }
+}
+
+/* Message menu, refined: quick reactions that spring up under the pointer, Reply, and a "⋯"
+   button opening a labelled menu (Forward, Copy, Pin, Edit, Delete). Works in the panel too. */
+.note-actions { flex-wrap: nowrap !important; max-width: none !important; white-space: nowrap !important; }
+.note-actions-sep { flex-basis: auto !important; width: 1px !important; height: 18px !important; margin: 0 4px !important; background: #e6e8ef !important; }
+.note-actions .note-emoji { font-size: 18px; transition: transform .28s cubic-bezier(.34, 1.56, .64, 1), background-color .2s ease; }
+.note-actions .note-emoji:hover { transform: translateY(-4px) scale(1.32) !important; background: transparent !important; }
+.note-actions .note-emoji:active { transform: scale(.9) !important; }
+.note-actions .note-emoji.on { background: color-mix(in srgb, var(--brand) 14%, #fff) !important; }
+.note-actions.menu-open { opacity: 1 !important; visibility: visible !important; pointer-events: auto !important; transform: none !important; display: flex; }
+.note-more-btn.on { background: color-mix(in srgb, var(--brand) 12%, #fff) !important; color: var(--brand-dark) !important; }
+
+.note-more-menu {
+  position: absolute; z-index: 6; top: calc(100% + 6px); min-width: 196px; display: grid; padding: 6px;
+  border-radius: 14px; background: #fff; color: var(--text);
+  box-shadow: 0 2px 4px rgb(16 24 40 / 6%), 0 14px 36px rgb(16 24 40 / 16%);
+  transform-origin: top right; animation: menu-in .22s cubic-bezier(.22, 1, .36, 1) both;
+}
+.note.mine .note-more-menu { right: 0; }
+.note.theirs .note-more-menu { left: 0; transform-origin: top left; }
+@keyframes menu-in { from { opacity: 0; transform: translateY(-4px) scale(.95); } to { opacity: 1; transform: none; } }
+.note-actions .note-more-menu button {
+  width: auto !important; height: 38px !important; display: flex !important; align-items: center; justify-content: flex-start; gap: 12px;
+  padding: 0 12px !important; border-radius: 10px !important; color: #2f343b !important; font-size: 14px !important; font-weight: 500;
+  transform: none !important; transition: background-color .15s ease !important;
+}
+.note-actions .note-more-menu button svg { color: #6b717b; }
+.note-actions .note-more-menu button:hover, .note-actions .note-more-menu button:focus-visible { background: #f2f4f8 !important; }
+.note-actions .note-more-menu button.danger { color: #c92a2a !important; }
+.note-actions .note-more-menu button.danger svg { color: #c92a2a; }
+.note-actions .note-more-menu button.danger:hover { background: #fdecec !important; }
+.note-more-sep { height: 1px; margin: 4px 6px; background: #eceef3; }
+
+/* Reactions: soft chips hanging off the bubble's bottom edge, like Teams. */
+.notes-page .note:has(.note-reactions) { margin-bottom: 16px; }
+.notes-page .note-reactions { position: absolute; bottom: -15px; z-index: 2; display: flex; gap: 4px; margin: 0; }
+.notes-page .note.mine .note-reactions { right: 12px; }
+.notes-page .note.theirs .note-reactions { left: 12px; }
+.notes-page .note-reactions button {
+  height: 26px; padding: 0 8px; gap: 4px; border: 0; border-radius: 99px; background: #fff; font-size: 14px;
+  box-shadow: 0 0 0 2px var(--soft-bg, #f4f5fa), 0 2px 8px rgb(16 24 40 / 10%);
+}
+.notes-page .note-reactions button b { color: #4f555e; font-size: 11.5px; }
+.notes-page .note-reactions button.on { background: color-mix(in srgb, var(--brand) 13%, #fff); }
+.notes-page .note-reactions button.on b { color: var(--brand-dark); }
+.notes-page .note-reactions button:hover { transform: translateY(-2px) scale(1.06); box-shadow: 0 0 0 2px var(--soft-bg, #f4f5fa), 0 6px 14px rgb(16 24 40 / 14%); }
+@media (prefers-reduced-motion: reduce) {
+  .note-more-menu { animation: none; }
+  .note-actions .note-emoji, .note-actions .note-emoji:hover { transition: none; transform: none !important; }
+}
+/* The message being used sits above its neighbours, so its menu is never covered. */
+.note-wrap { position: relative; }
+.note-wrap:hover, .note-wrap:focus-within, .note-wrap:has(.note.picked) { z-index: 4; }
+.note-wrap:has(.note-actions.menu-open) { z-index: 8; }
+.note-more-menu.up { top: auto; bottom: calc(100% + 6px); transform-origin: bottom right; }
+.note.theirs .note-more-menu.up { transform-origin: bottom left; }

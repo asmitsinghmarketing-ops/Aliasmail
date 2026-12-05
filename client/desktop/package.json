@@ -22,6 +22,8 @@
       "preload.cjs",
       "updater.cjs",
       "control.cjs",
+      "screenPicker.cjs",
+      "pickerPreload.cjs",
       "package.json",
       "assets/**/*"
     ],

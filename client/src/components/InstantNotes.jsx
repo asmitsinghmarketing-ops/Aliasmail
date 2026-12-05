@@ -43,6 +43,11 @@ const keyOf = (t) => (isGroup(t) ? `group:${t.id}` : t?.address);
 const preview = (note) => (note.deleted ? 'Note deleted' : note.text || (note.files.length ? `Attachment: ${note.files.map((f) => f.name).join(', ')}` : ''));
 const REACTIONS = ['👍', '❤️', '😂', '🎉', '✅'];
 /** "Today", "Yesterday", or the date, for the line between days in a conversation. */
+/** Three dots that wave while someone types. */
+function TypingDots() {
+  return <span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>;
+}
+
 function dayLine(iso) {
   const day = new Date(iso);
   const today = new Date();
@@ -67,7 +72,11 @@ function GroupAvatar({ group, me, size = '' }) {
  * opens a conversation straight away (an address or "group:<id>", from a pop-up or a
  * notification). `onRead` lowers the unread badge.
  */
-export default function InstantNotes({ me, incoming, startWith, onClose, onRead }) {
+/**
+ * `page`: the full Chat window (its own browser/app window) rather than the side panel. `onCall` and
+ * `onMeeting` let that window hand calls to the main window, so a call never rings in two places.
+ */
+export default function InstantNotes({ me, incoming, startWith, onClose, onRead, page = false, onCall, onMeeting }) {
   const [threads, setThreads] = useState(null);
   const [thread, setThread] = useState(null); // the open conversation
   const [view, setView] = useState('list'); // 'list' | 'chat' | 'new-group' | 'group-info'
@@ -92,7 +101,14 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
   const [pinIndex, setPinIndex] = useState(0);
   const [toast, setToast] = useState('');
   const [tab, setTab] = useState('chat'); // chat | files | pinned
-  const wide = useWide();
+  const [listIntro, setListIntro] = useState(true); // rows rise in once, when the list first loads
+  const [quiet, setQuiet] = useState(null);
+  const [menuFor, setMenuFor] = useState(null); // the note whose "more" menu is open
+  const [menuUp, setMenuUp] = useState(false); // not enough room below: the menu opens upwards
+  const [launched, setLaunched] = useState(0); // bumps on each send: the arrow flies off // the note just sent: no hover menu until the mouse moves
+  const wide = useWide(page ? '(min-width: 720px)' : '(min-width: 1100px)');
+  const seen = useRef(new Set()); // notes already there when the chat opened (only new ones animate in)
+  const smoothScroll = useRef(false);
   const pendingCaret = useRef(null);
   useLayoutEffect(() => {
     if (pendingCaret.current === null) return;
@@ -125,6 +141,11 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
       })
       .catch((err) => setError(err.message));
   useEffect(() => { loadThreads(); }, []);
+  useEffect(() => {
+    if (!threads || !listIntro) return undefined;
+    const timer = setTimeout(() => setListIntro(false), 900);
+    return () => clearTimeout(timer);
+  }, [threads, listIntro]);
 
   const people = (threads || []).filter((t) => !isGroup(t));
   const needle = query.trim().toLowerCase();
@@ -263,9 +284,9 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
   const typingText = (t) => {
     const who = typers(t);
     if (!who.length) return '';
-    if (!isGroup(t)) return 'typing…';
+    if (!isGroup(t)) return `${firstName(t)} is typing`;
     const names = who.map((a) => firstName(t.members.find((m) => m.address === a) || { address: a }));
-    return `${names.join(', ')} ${names.length === 1 ? 'is' : 'are'} typing…`;
+    return names.length > 2 ? `${names.length} people are typing` : `${names.join(' and ')} ${names.length === 1 ? 'is' : 'are'} typing`;
   };
 
   const isOnline = (t) => (online ? online.has(t.address) : Boolean(t.online));
@@ -281,18 +302,19 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
   useEffect(() => {
     const onKey = (e) => {
       if (e.key !== 'Escape') return;
-      if (forwarding) setForwarding(null);
+      if (menuFor) setMenuFor(null);
+      else if (forwarding) setForwarding(null);
       else if (mentionQuery) setMentionQuery(null);
       else if (picked) setPicked(null);
       else if (editing) cancelEdit();
       else if (replyTo) setReplyTo(null);
       else if (view === 'group-info') setView('chat');
       else if (view !== 'list') backToList();
-      else onClose();
+      else if (!page) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [view, onClose, picked, replyTo, editing, forwarding, mentionQuery]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [view, onClose, picked, replyTo, editing, forwarding, mentionQuery, menuFor]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A note pushed while the panel is open: into the open conversation, or the list's preview.
   useEffect(() => {
@@ -306,8 +328,43 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
   }, [incoming]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    bottom.current?.scrollIntoView({ block: 'end' });
+    // Straight to the latest when a chat opens; new notes after that glide into view.
+    bottom.current?.scrollIntoView({ block: 'end', behavior: smoothScroll.current ? 'smooth' : 'auto' });
+    if (notes.length) smoothScroll.current = true;
   }, [notes]);
+
+  // The "more" menu opens downwards; upwards if it would run off the bottom and fits above;
+  // otherwise the chat scrolls just enough to show it.
+  useLayoutEffect(() => {
+    if (!menuFor || menuUp) return;
+    const menu = document.querySelector('.note-more-menu');
+    const list = menu?.closest('.notes-list');
+    if (!menu || !list) return;
+    const box = list.getBoundingClientRect();
+    const rect = menu.getBoundingClientRect();
+    if (rect.bottom <= box.bottom) return;
+    const pill = menu.parentElement.getBoundingClientRect();
+    if (pill.top - 6 - rect.height >= box.top) setMenuUp(true);
+    else menu.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [menuFor, menuUp]);
+
+  // The "more" menu closes on a click anywhere else.
+  useEffect(() => {
+    if (!menuFor) return undefined;
+    const away = (e) => { if (!e.target.closest?.('.note-more-menu, .note-more-btn')) setMenuFor(null); };
+    document.addEventListener('pointerdown', away);
+    return () => document.removeEventListener('pointerdown', away);
+  }, [menuFor]);
+
+  // Someone starts typing while you're at the latest message: bring their bubble into view.
+  const typingNow = thread ? typers(thread).length : 0;
+  useEffect(() => {
+    const list = bottom.current?.parentElement;
+    if (!typingNow || !list) return;
+    if (list.scrollHeight - list.scrollTop - list.clientHeight < 160) {
+      setTimeout(() => bottom.current?.scrollIntoView({ block: 'end', behavior: 'smooth' }), 60);
+    }
+  }, [typingNow]);
 
   async function markRead(t) {
     const target = isGroup(t) ? { group: t.id } : { with: t.address };
@@ -327,7 +384,10 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
     setMentions([]);
     setPinIndex(0);
     setTab('chat');
-    setNotes(await api(isGroup(t) ? `/notes?group=${encodeURIComponent(t.id)}` : `/notes?with=${encodeURIComponent(t.address)}`).catch((err) => { setError(err.message); return []; }));
+    smoothScroll.current = false;
+    const list = await api(isGroup(t) ? `/notes?group=${encodeURIComponent(t.id)}` : `/notes?with=${encodeURIComponent(t.address)}`).catch((err) => { setError(err.message); return []; });
+    seen.current = new Set(list.map((n) => n.id));
+    setNotes(list);
     if (t.unread) {
       await markRead(t);
       loadThreads();
@@ -379,6 +439,8 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
       const note = answer.http || answer.note;
       lastTyping.current = 0;
       setNotes((list) => (list.some((n) => n.id === note.id) ? list : [...list, note]));
+      setQuiet(note.id);
+      setLaunched((n) => n + 1);
       setText('');
       setFiles([]);
       setReplyTo(null);
@@ -397,16 +459,29 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
     if (!thread) return;
     const to = isGroup(thread) ? thread.members.map((m) => m.address).filter((a) => a !== me).slice(0, 5) : [thread.address];
     setError('');
-    startCall({ to, video }).catch((err) => setError(err.message));
+    if (onCall) onCall({ to, video });
+    else startCall({ to, video }).catch((err) => setError(err.message));
   }
 
   const memberOf = (address) => (isGroup(thread) ? thread.members.find((m) => m.address === address) : null) || { address };
   const seenBy = (n) => (n.readBy || []).map((a) => nameOf(memberOf(a)));
 
+  // Up/Down (and Home/End) move between chats in the list, like a menu.
+  const moveInList = (e) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const items = [...e.currentTarget.parentElement.querySelectorAll('.notes-thread')];
+    const at = items.indexOf(e.currentTarget);
+    const next = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : at + (e.key === 'ArrowDown' ? 1 : -1);
+    if (items[next]) {
+      e.preventDefault();
+      items[next].focus();
+    }
+  };
+
   const listHead = (
     <>
             <div className="notes-who notes-title">
-              <strong>Notes</strong>
+              <strong>{page ? 'Chat' : 'Notes'}</strong>
               <span className="muted small">Private to your team · never emailed</span>
             </div>
             {people.length >= 2 && (
@@ -414,13 +489,32 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                 <Icon name="personAdd" />
               </button>
             )}
-            <button type="button" className="icon-btn notes-call" aria-label="New meeting with a link" title="New meeting with a link to share" onClick={() => startMeeting({ video: true }).catch((err) => setError(err.message))}>
+            <button type="button" className="icon-btn notes-call" aria-label="New meeting with a link" title="New meeting with a link to share" onClick={() => (onMeeting ? onMeeting() : startMeeting({ video: true }).catch((err) => setError(err.message)))}>
               <Icon name="videocam" />
             </button>
     </>
   );
+  // A chat that moves (a new message lifts it to the top) glides there instead of jumping.
+  const threadsBox = useRef(null);
+  const threadRects = useRef(new Map());
+  const order = shownThreads.map(keyOf).join('|');
+  useLayoutEffect(() => {
+    const box = threadsBox.current;
+    if (!box) return;
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const next = new Map();
+    box.querySelectorAll('.notes-thread[data-key]').forEach((row) => {
+      const rect = row.getBoundingClientRect();
+      next.set(row.dataset.key, rect.top);
+      const before = threadRects.current.get(row.dataset.key);
+      if (reduce || before === undefined || Math.abs(before - rect.top) < 1) return;
+      row.animate([{ transform: `translateY(${before - rect.top}px)` }, { transform: 'none' }], { duration: 420, easing: 'cubic-bezier(.22, 1, .36, 1)' });
+    });
+    threadRects.current = next;
+  }, [order]);
+
   const listBody = (
-        <div className="notes-threads">
+        <div ref={threadsBox} className={`notes-threads ${listIntro ? 'intro' : ''}`} role="navigation" aria-label="Chats">
           {threads?.length > 0 && (
             <div className="notes-tools">
               <label className="notes-search">
@@ -440,7 +534,22 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
             <div className="muted notes-empty">{query.trim() ? `Nobody matches “${query.trim()}”.` : filter === 'unread' ? 'You’re all caught up.' : 'No groups yet. Start one with the people button above.'}</div>
           )}
           {shownThreads.map((t) => (
-            <button key={keyOf(t)} type="button" className={`notes-thread ${t.unread ? 'unread' : ''} ${thread && keyOf(t) === keyOf(thread) ? 'active' : ''}`} onClick={() => open(t)}>
+            <button
+              key={keyOf(t)}
+              data-key={keyOf(t)}
+              type="button"
+              className={`notes-thread ${t.unread ? 'unread' : ''} ${thread && keyOf(t) === keyOf(thread) ? 'active' : ''}`}
+              aria-current={thread && keyOf(t) === keyOf(thread) ? 'true' : undefined}
+              aria-label={[
+                isGroup(t) ? `${t.name}, group of ${t.members.length}` : `${nameOf(t)}${isOnline(t) ? ', online' : ''}`,
+                t.unread ? `${t.unread} unread` : '',
+                typingText(t) || (t.last
+                  ? `last message from ${t.last.from === me ? 'you' : isGroup(t) ? nameOf(t.members.find((m) => m.address === t.last.from) || { address: t.last.from }) : nameOf(t)}: ${preview(t.last)}, ${formatDate(t.last.at)}`
+                  : 'no messages yet'),
+              ].filter(Boolean).join(', ')}
+              onClick={() => open(t)}
+              onKeyDown={moveInList}
+            >
               {isGroup(t) ? (
                 <GroupAvatar group={t} me={me} />
               ) : (
@@ -455,12 +564,12 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                   {t.last && <span className="muted small">{formatDate(t.last.at)}</span>}
                 </span>
                 <span className={`small notes-preview ${typingText(t) ? 'notes-typing' : 'muted'}`}>
-                  {typingText(t) || (t.last
+                  {typingText(t) ? <><TypingDots />{isGroup(t) ? typingText(t) : 'typing'}</> : (t.last
                     ? `${t.last.from === me ? 'You: ' : isGroup(t) ? `${firstName(t.members.find((m) => m.address === t.last.from) || { address: t.last.from })}: ` : ''}${preview(t.last)}`
                     : isGroup(t) ? `${t.members.length} people · say hello` : 'Send the first note')}
                 </span>
               </span>
-              {t.unread > 0 && <span className="notes-badge">{t.unread}</span>}
+              {t.unread > 0 && <span key={t.unread} className="notes-badge" aria-hidden="true">{t.unread}</span>}
             </button>
           ))}
         </div>
@@ -472,7 +581,17 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
   const tabsBar = (
     <div className="notes-tabs" role="tablist" aria-label="Chat sections">
       {[['chat', 'Chat', 0], ['files', 'Files', sharedFiles.length], ['pinned', 'Pinned', pinnedList.length]].map(([value, label, count]) => (
-        <button key={value} type="button" role="tab" aria-selected={tab === value} className={tab === value ? 'on' : ''} onClick={() => setTab(value)}>
+        <button key={value} type="button" role="tab" aria-selected={tab === value} tabIndex={tab === value ? 0 : -1} className={tab === value ? 'on' : ''} onClick={() => setTab(value)}
+          onKeyDown={(e) => {
+            const order = ['chat', 'files', 'pinned'];
+            if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+            e.preventDefault();
+            const next = order[(order.indexOf(value) + (e.key === 'ArrowRight' ? 1 : 2)) % 3];
+            setTab(next);
+            e.currentTarget.parentElement.querySelector(`[data-tab="${next}"]`)?.focus();
+          }}
+          data-tab={value}
+        >
           {label}{count > 0 && <span className="notes-tab-count">{count}</span>}
         </button>
       ))}
@@ -509,7 +628,7 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
   );
 
   return (
-    <aside className={`notes-panel ${wide ? 'wide' : ''}`} role="dialog" aria-label="Instant notes">
+    <aside className={`notes-panel ${wide ? 'wide' : ''} ${page ? 'notes-page' : ''}`} role={page ? 'main' : 'dialog'} aria-label={page ? 'Chat' : 'Instant notes'}>
       {wide && (
         <div className="notes-side">
           <header className="notes-head notes-side-head">{listHead}</header>
@@ -528,8 +647,8 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                 <GroupAvatar group={thread} me={me} size="sm" />
                 <span className="notes-who">
                   <strong>{thread.name}</strong>
-                  <span className={`small ${typingText(thread) ? 'notes-typing' : 'muted'}`}>
-                    {typingText(thread) || `${thread.members.length} people${onlineCount(thread) ? ` · ${onlineCount(thread)} online` : ''}`}
+                  <span className={`small ${typingText(thread) ? 'notes-typing' : 'muted'}`} aria-live="polite">
+                    {typingText(thread) ? <><TypingDots />{typingText(thread)}</> : `${thread.members.length} people${onlineCount(thread) ? ` · ${onlineCount(thread)} online` : ''}`}
                   </span>
                 </span>
               </button>
@@ -541,8 +660,8 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                 </span>
                 <div className="notes-who">
                   <strong>{nameOf(thread)}</strong>
-                  <span className={`small ${typingText(thread) ? 'notes-typing' : 'muted'}`}>
-                    {typingText(thread) || (isOnline(thread) ? 'Online now' : thread.address)}
+                  <span className={`small ${typingText(thread) ? 'notes-typing' : 'muted'}`} aria-live="polite">
+                    {typingText(thread) ? <><TypingDots />{typingText(thread)}</> : (isOnline(thread) ? 'Online now' : thread.address)}
                   </span>
                 </div>
               </>
@@ -575,9 +694,11 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
             <span className="muted small">Private to your team · never emailed</span>
           </div>
         ) : listHead}
-        <button type="button" className="icon-btn" aria-label="Close" onClick={onClose}>
-          <Icon name="close" />
-        </button>
+        {!page && (
+          <button type="button" className="icon-btn" aria-label="Close" onClick={onClose}>
+            <Icon name="close" />
+          </button>
+        )}
       </header>
 
       {view === 'list' && (wide ? (
@@ -612,7 +733,8 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
       )}
 
       {view === 'chat' && thread && (
-        <>
+        // Keyed by conversation, so switching chats fades the new one in.
+        <div className="notes-chat" key={keyOf(thread)}>
           {tabsBar}
           {tab === 'files' && filesTab}
           {tab === 'pinned' && pinnedTab}
@@ -639,7 +761,7 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
               </div>
             );
           })()}
-          <div className="notes-list">
+          <div className="notes-list" role="log" aria-live="polite" aria-relevant="additions" aria-label={`Messages with ${isGroup(thread) ? thread.name : nameOf(thread)}`}>
             {notes.length === 0 && (
               <div className="notes-hello">
                 {isGroup(thread) ? <GroupAvatar group={thread} me={me} size="lg" /> : <Avatar url={thread.avatarUrl} person={thread} color={thread.color} size="lg" />}
@@ -661,7 +783,7 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
               const reactions = Object.entries(n.reactions || {}).filter(([, who]) => who.length);
               const quotedFrom = n.replyTo && (n.replyTo.from === me ? 'You' : nameOf(isGroup(thread) ? memberOf(n.replyTo.from) : thread));
               return (
-                <div key={n.id} className={`note-wrap ${follows ? 'follows' : ''} ${mine ? 'mine' : 'theirs'}`}>
+                <div key={n.id} className={`note-wrap ${follows ? 'follows' : ''} ${mine ? 'mine' : 'theirs'} ${seen.current.has(n.id) ? '' : 'fresh'}`}>
                 {newDay && <div className="note-day"><span>{dayLine(n.at)}</span></div>}
                 <div className="note-row">
                 {!mine && (
@@ -671,8 +793,20 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                 )}
                 <div
                   id={`note-${n.id}`}
-                  className={`note ${mine ? 'mine' : 'theirs'} ${n.deleted ? 'deleted' : ''} ${picked === n.id ? 'picked' : ''} ${n.priority ? `prio-${n.priority}` : ''} ${(n.mentions || []).includes(me) ? 'mentions-me' : ''} ${editing?.id === n.id ? 'editing' : ''}`}
+                  onMouseMove={quiet === n.id ? () => setQuiet(null) : undefined}
+                  className={`note ${quiet === n.id ? 'quiet' : ''} ${mine ? 'mine' : 'theirs'} ${n.deleted ? 'deleted' : ''} ${picked === n.id ? 'picked' : ''} ${n.priority ? `prio-${n.priority}` : ''} ${(n.mentions || []).includes(me) ? 'mentions-me' : ''} ${editing?.id === n.id ? 'editing' : ''}`}
+                  role="article"
+                  tabIndex={0}
+                  aria-label={`${mine ? 'You' : isGroup(thread) ? nameOf(sender) : nameOf(thread)}, ${formatDate(n.at)}${n.priority ? `, ${n.priority}` : ''}${(n.mentions || []).includes(me) ? ', mentions you' : ''}`}
+                  aria-keyshortcuts="Enter"
                   onClick={(e) => { if (!n.deleted && !e.target.closest('a, button')) setPicked((id) => (id === n.id ? null : n.id)); }}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget || n.deleted) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setPicked((id) => (id === n.id ? null : n.id));
+                    }
+                  }}
                 >
                   {!follows && (
                     <div className="note-head">
@@ -690,17 +824,38 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                   )}
                   {n.deleted && <p className="note-deleted"><Icon name="trash" size={14} /> {mine ? 'You deleted this note' : 'This note was deleted'}</p>}
                   {!n.deleted && (
-                    <div className="note-actions" role="toolbar" aria-label="Note actions">
+                    <div className={`note-actions ${menuFor === n.id ? 'menu-open' : ''}`} role="toolbar" aria-label="Message actions">
                       {REACTIONS.map((emoji) => (
-                        <button key={emoji} type="button" className={(n.reactions?.[emoji] || []).includes(me) ? 'on' : ''} aria-label={`React ${emoji}`} title={`React ${emoji}`} onClick={() => react(n, emoji)}>{emoji}</button>
+                        <button key={emoji} type="button" className={`note-emoji ${(n.reactions?.[emoji] || []).includes(me) ? 'on' : ''}`} aria-label={`React ${emoji}`} aria-pressed={(n.reactions?.[emoji] || []).includes(me)} title={`React ${emoji}`} onClick={() => { setMenuFor(null); react(n, emoji); }}>{emoji}</button>
                       ))}
                       <span className="note-actions-sep" />
-                      <button type="button" aria-label="Reply" title="Reply" onClick={() => answer(n)}><Icon name="reply" size={16} /></button>
-                      <button type="button" aria-label="Forward" title="Forward" onClick={() => { setPicked(null); setForwarding(n); }}><Icon name="forward" size={16} /></button>
-                      {n.text && <button type="button" aria-label="Copy text" title="Copy text" onClick={() => copyNote(n)}><Icon name="copy" size={16} /></button>}
-                      <button type="button" className={n.pinned ? 'on' : ''} aria-label={n.pinned ? 'Unpin' : 'Pin to the top'} title={n.pinned ? 'Unpin' : 'Pin to the top of this chat'} onClick={() => togglePin(n)}><Icon name="pin" size={16} /></button>
-                      {mine && n.text && <button type="button" aria-label="Edit" title="Edit" onClick={() => startEdit(n)}><Icon name="edit" size={16} /></button>}
-                      {mine && <button type="button" className="danger" aria-label="Delete for everyone" title="Delete for everyone" onClick={() => removeNote(n)}><Icon name="trash" size={16} /></button>}
+                      <button type="button" aria-label="Reply" title="Reply" onClick={() => { setMenuFor(null); answer(n); }}><Icon name="reply" size={17} /></button>
+                      <button
+                        type="button"
+                        className={`note-more-btn ${menuFor === n.id ? 'on' : ''}`}
+                        aria-label="More actions"
+                        title="More"
+                        aria-haspopup="menu"
+                        aria-expanded={menuFor === n.id}
+                        onClick={() => { setMenuUp(false); setMenuFor((id) => (id === n.id ? null : n.id)); }}
+                      >
+                        <Icon name="moreVert" size={17} />
+                      </button>
+                      {menuFor === n.id && (
+                        <div className={`note-more-menu ${menuUp ? 'up' : ''}`} role="menu" aria-label="Message options">
+                          <button type="button" role="menuitem" onClick={() => { setMenuFor(null); answer(n); }}><Icon name="reply" size={18} />Reply</button>
+                          <button type="button" role="menuitem" onClick={() => { setMenuFor(null); setPicked(null); setForwarding(n); }}><Icon name="forward" size={18} />Forward</button>
+                          {n.text && <button type="button" role="menuitem" onClick={() => { setMenuFor(null); copyNote(n); }}><Icon name="copy" size={18} />Copy text</button>}
+                          <button type="button" role="menuitem" onClick={() => { setMenuFor(null); togglePin(n); }}><Icon name="pin" size={18} />{n.pinned ? 'Unpin' : 'Pin to the top'}</button>
+                          {mine && n.text && <button type="button" role="menuitem" onClick={() => { setMenuFor(null); startEdit(n); }}><Icon name="edit" size={18} />Edit</button>}
+                          {mine && (
+                            <>
+                              <span className="note-more-sep" role="separator" />
+                              <button type="button" role="menuitem" className="danger" onClick={() => { setMenuFor(null); removeNote(n); }}><Icon name="trash" size={18} />Delete for everyone</button>
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                   {!n.deleted && (n.priority || n.forwarded) && (
@@ -736,10 +891,12 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                     <span className="note-reactions">
                       {reactions.map(([emoji, who]) => (
                         <button
-                          key={emoji}
+                          key={`${emoji}-${who.length}`}
                           type="button"
                           className={who.includes(me) ? 'on' : ''}
                           title={who.map((a) => (a === me ? 'You' : nameOf(isGroup(thread) ? memberOf(a) : thread))).join(', ')}
+                          aria-label={`${emoji} ${who.length}: ${who.map((a) => (a === me ? 'You' : nameOf(isGroup(thread) ? memberOf(a) : thread))).join(', ')}. ${who.includes(me) ? 'Remove your reaction' : 'React the same'}`}
+                          aria-pressed={who.includes(me)}
                           onClick={() => react(n, emoji)}
                         >{emoji}<b>{who.length}</b></button>
                       ))}
@@ -750,6 +907,19 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                 </div>
               );
             })}
+            {(() => {
+              const who = typers(thread);
+              const person = who.length ? (isGroup(thread) ? memberOf(who[0]) : thread) : null;
+              return (
+                <div className={`note-typing ${who.length ? 'on' : ''}`} aria-hidden="true">
+                  <div className="note-typing-inner">
+                    {person && <Avatar url={person.avatarUrl} person={person} color={person.color} size="sm" />}
+                    <div className="note-typing-bubble"><span /><span /><span /></div>
+                    {who.length > 1 && <small className="note-typing-more">+{who.length - 1}</small>}
+                  </div>
+                </div>
+              );
+            })()}
             <div ref={bottom} />
           </div>
 
@@ -847,12 +1017,12 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
                 }}
               />
               <button className="notes-send" disabled={busy || (!text.trim() && !files.length)} aria-label={busy ? 'Sending' : editing ? 'Save' : 'Send'} title={editing ? 'Save (Enter)' : 'Send (Enter)'}>
-                <Icon name={busy ? 'refresh' : editing ? 'check' : 'send'} size={19} className={busy ? 'spin' : ''} />
+                <Icon key={launched} name={busy ? 'refresh' : editing ? 'check' : 'send'} size={19} className={busy ? 'spin' : launched ? 'notes-send-arrow' : ''} />
               </button>
             </div>
           </form>
           </>)}
-        </>
+        </div>
       )}
       </div>
       {forwarding && (
@@ -882,22 +1052,22 @@ export default function InstantNotes({ me, incoming, startWith, onClose, onRead 
         </div>
       )}
       {toast && <div className="notes-toast" role="status">{toast}</div>}
-      {error && <div className="alert notes-error">{error}</div>}
+      {error && <div className="alert notes-error" role="alert">{error}</div>}
     </aside>
   );
 }
 
 /** True on screens wide enough for the chat list and the chat side by side. */
-function useWide() {
-  const query = '(min-width: 1100px)';
+function useWide(query = '(min-width: 1100px)') {
   const [wide, setWide] = useState(() => window.matchMedia?.(query).matches ?? false);
   useEffect(() => {
     const list = window.matchMedia?.(query);
     if (!list) return undefined;
     const update = () => setWide(list.matches);
     list.addEventListener('change', update);
+    update();
     return () => list.removeEventListener('change', update);
-  }, []);
+  }, [query]);
   return wide;
 }
 

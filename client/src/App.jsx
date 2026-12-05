@@ -13,6 +13,7 @@ import OpenInAppPrompt from './components/OpenInAppPrompt.jsx';
 import { watchIncomingLinks } from './openInApp.js';
 import AriaTooltip from './components/AriaTooltip.jsx';
 import { startAttendanceHeartbeat } from './attendance.js';
+import { isChatWindow, listenForChatWindowCalls } from './chatWindow.js';
 
 const Mailbox = lazyPage(() => import('./components/Mailbox.jsx'));
 const Admin = lazyPage(() => import('./components/Admin.jsx'));
@@ -24,13 +25,14 @@ const Recordings = lazyPage(() => import('./components/Recordings.jsx'));
 const JoinMeeting = lazyPage(() => import('./components/JoinMeeting.jsx'));
 const InstallPage = lazyPage(() => import('./components/InstallPage.jsx'));
 const MeetingNotes = lazyPage(() => import('./components/MeetingNotes.jsx'));
+const ChatWindow = lazyPage(() => import('./components/ChatWindow.jsx'));
 
 // A meeting link: /join/abc-defg-hij
 const joinCodeOf = () => /^\/join\/([a-z]{3}-[a-z]{4}-[a-z]{3})\/?$/i.exec(window.location.pathname)?.[1]?.toLowerCase() || null;
 
 // Start on the mailbox's code straight away, while the sign-in check runs, so one doesn't wait for
 // the other. The sign-in page doesn't depend on it and shows as soon as the check answers.
-if (!isInstallPage()) Mailbox.preload();
+if (!isInstallPage() && !isChatWindow()) Mailbox.preload();
 
 const OWNER_COLOR = '#e8590c';
 
@@ -51,6 +53,8 @@ export default function App() {
   }, [joinCode]);
   if (isInstallPage()) return <Suspense fallback={null}><InstallPage /></Suspense>;
   // A meeting's notes opened in their own tab: private to this device, so no sign-in check.
+  // Chat in its own window.
+  if (isChatWindow()) return <><Suspense fallback={null}><ChatWindow /></Suspense><DialogHost /></>;
   if (notesId) return <Suspense fallback={null}><MeetingNotes id={notesId} title={new URLSearchParams(window.location.search).get('title') || ''} /></Suspense>;
   // A teammate who joined from the link carries on in the app, with the call on screen.
   if (joinCode) {
@@ -141,6 +145,11 @@ function Screen() {
     navigator.serviceWorker?.addEventListener('message', onOpen);
     return () => navigator.serviceWorker?.removeEventListener('message', onOpen);
   }, []);
+
+  // Calls asked for in the Chat window ring here, where the call screen lives.
+  useEffect(() => listenForChatWindowCalls(({ to, video, meeting }) => {
+    import('./calls.js').then(({ startCall, startMeeting }) => (meeting ? startMeeting({ video: true }) : startCall({ to, video }))).catch(() => {});
+  }), []);
 
   // The logo screen stays up until the sign-in check has answered.
   useEffect(() => {

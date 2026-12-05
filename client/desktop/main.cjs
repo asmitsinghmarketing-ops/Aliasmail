@@ -2,11 +2,12 @@
 
 const path = require('node:path');
 const {
-  app, BrowserWindow, Menu, Notification, Tray, desktopCapturer, dialog,
+  app, BrowserWindow, Menu, Notification, Tray,
   ipcMain, nativeImage, session, shell,
 } = require('electron');
 const { startUpdater } = require('./updater.cjs');
 const control = require('./control.cjs');
+const { pickSource } = require('./screenPicker.cjs');
 
 const APP_URL = 'https://mail.nexternconsultancy.com';
 const APP_ORIGIN = new URL(APP_URL).origin;
@@ -151,24 +152,7 @@ function configurePermissions() {
       return;
     }
     try {
-      const sources = (await desktopCapturer.getSources({
-        types: ['screen', 'window'],
-        thumbnailSize: { width: 0, height: 0 },
-        fetchWindowIcons: false,
-      })).slice(0, 12);
-      if (!sources.length) return callback(null);
-      const cancelId = sources.length;
-      const choice = await dialog.showMessageBox(mainWindow, {
-        type: 'question',
-        title: 'Share your screen',
-        message: 'Choose a screen or window to present',
-        detail: 'Only the selected source will be visible to call participants.',
-        buttons: [...sources.map((source) => source.name || 'Screen'), 'Cancel'],
-        cancelId,
-        defaultId: 0,
-        noLink: true,
-      });
-      const picked = choice.response === cancelId ? null : sources[choice.response];
+      const picked = await pickSource(mainWindow);
       control.rememberShare(picked);
       callback(picked ? { video: picked } : null);
     } catch {
@@ -202,6 +186,20 @@ function createWindow() {
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    // Chat in its own app window, like the main one (no menu bar, its own taskbar entry).
+    if (trustedUrl(url) && /^\/chat\/?$/.test(new URL(url).pathname)) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          title: 'Chat · Nextspace',
+          icon: iconPath(),
+          minWidth: 480,
+          minHeight: 520,
+          autoHideMenuBar: true,
+          backgroundColor: '#f5f6f8',
+        },
+      };
+    }
     if (trustedUrl(url)) return { action: 'allow' };
     void shell.openExternal(url);
     return { action: 'deny' };

@@ -13,6 +13,7 @@ import Logo, { Wordmark } from './Logo.jsx';
 import { LabelMenu, Popover, TimeMenu, shortTime, snoozeOptions } from './Menus.jsx';
 import MessageView from './MessageView.jsx';
 import InstantNotes from './InstantNotes.jsx';
+import { openChatWindow } from '../chatWindow.js';
 import NotifyPrompt from './NotifyPrompt.jsx';
 import { subscribe } from '../live.js';
 import { useRowSwipe } from '../rowSwipe.js';
@@ -1707,6 +1708,8 @@ export default function Mailbox({ user, account = user, mailboxes = [], shared =
   }, [inboxTabs, category]);
 
   const railTabs = [
+    // Chat opens in its own window (phones and the Android app: the full-screen chat panel).
+    { id: 'chat', label: 'Chat', title: 'Chat (opens in its own window)', icon: 'chat', badge: notesUnread, onClick: () => { if (!openChatWindow()) openNotes(); } },
     { id: 'tasks', label: 'Tasks', icon: 'checkCircle', onClick: onOpenTasks },
     { id: 'attendance', label: 'Attendance', icon: 'clock', onClick: onOpenAttendance, hidden: shared },
     // Meet: start or join a meeting, the calendar of scheduled ones, and recordings, all in one place.
