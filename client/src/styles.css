@@ -4369,3 +4369,23 @@ html.native-android .settings-page .settings-foot {
 .note-wrap:has(.note-actions.menu-open) { z-index: 8; }
 .note-more-menu.up { top: auto; bottom: calc(100% + 6px); transform-origin: bottom right; }
 .note.theirs .note-more-menu.up { transform-origin: bottom left; }
+
+/* Tasks: "Show tasks assigned to" filter beside the search. */
+.tasks-person-filter {
+  position: relative; flex: none; height: 40px; display: inline-flex; align-items: center; gap: 6px;
+  padding: 0 10px 0 12px; border-radius: 10px; background: var(--hover); color: var(--muted);
+  transition: background-color .2s ease, color .2s ease, box-shadow .2s ease;
+}
+.tasks-person-filter select {
+  max-width: 170px; height: 100%; border: 0; outline: 0; padding: 0 4px 0 0; background: none;
+  color: var(--text); font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; text-overflow: ellipsis;
+}
+.tasks-person-filter:focus-within { box-shadow: 0 0 0 2px var(--brand); }
+.tasks-person-filter.on { background: color-mix(in srgb, var(--brand) 12%, var(--surface)); color: var(--brand-dark); }
+.tasks-person-filter.on select { color: var(--brand-dark); font-weight: 600; }
+.tasks-person-clear { display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: none; color: inherit; cursor: pointer; }
+.tasks-person-clear:hover { background: color-mix(in srgb, var(--brand) 18%, transparent); }
+@media (max-width: 800px) {
+  .tasks-person-filter { height: 44px; padding: 0 8px; }
+  .tasks-person-filter select { max-width: 92px; }
+}

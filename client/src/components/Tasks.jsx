@@ -351,6 +351,7 @@ export default function Tasks({ user, startTask, onClose }) {
   const [lens, setLens] = useState('all');
   const [view, setView] = useState('agenda');
   const [query, setQuery] = useState('');
+  const [person, setPerson] = useState(''); // '' everyone · 'none' unassigned · an address
   const [selectedId, setSelectedId] = useState(null);
   const [week, setWeek] = useState(() => weekStart());
   const [importPreview, setImportPreview] = useState(null);
@@ -405,8 +406,11 @@ export default function Tasks({ user, startTask, onClose }) {
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return data.tasks.filter((task) => inLens(task) && (!needle || `${task.title} ${task.description} ${projectsById[task.projectId]?.name || ''}`.toLowerCase().includes(needle)));
-  }, [data.tasks, lens, query, projectsById, me]); // eslint-disable-line react-hooks/exhaustive-deps
+    // Search also finds a task by who it's assigned to ("mary" finds Mary's tasks).
+    const text = (task) => `${task.title} ${task.description} ${projectsById[task.projectId]?.name || ''} ${peopleByAddress[task.assignee]?.name || ''} ${task.assignee || ''}`.toLowerCase();
+    const byPerson = (task) => !person || (person === 'none' ? !task.assignee : task.assignee === person);
+    return data.tasks.filter((task) => inLens(task) && byPerson(task) && (!needle || text(task).includes(needle)));
+  }, [data.tasks, lens, query, person, projectsById, peopleByAddress, me]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const counts = useMemo(() => ({
     today: data.tasks.filter((task) => task.status !== 'done' && inLens(task, 'today')).length,
@@ -565,7 +569,19 @@ export default function Tasks({ user, startTask, onClose }) {
         <button className="tasks-brand" type="button" onClick={onClose} title="Back to mail"><Logo /><Wordmark /></button>
         <span className="tasks-divider" />
         <strong>Tasks</strong>
-        <label className="tasks-search"><Icon name="search" size={19} /><input aria-label="Search tasks" placeholder="Search tasks" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+        <label className="tasks-search"><Icon name="search" size={19} /><input aria-label="Search tasks by title, project or person" placeholder="Search tasks or people" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+        <label className={`tasks-person-filter ${person ? 'on' : ''}`} title="Show tasks assigned to">
+          <Icon name="person" size={18} />
+          <select aria-label="Show tasks assigned to" value={person} onChange={(event) => setPerson(event.target.value)}>
+            <option value="">Everyone</option>
+            {me && <option value={me}>Me</option>}
+            <option value="none">Unassigned</option>
+            {[...data.team].filter((item) => item.address !== me).sort((a, b) => (a.name || a.address).localeCompare(b.name || b.address)).map((item) => (
+              <option key={item.address} value={item.address}>{item.name || item.address}</option>
+            ))}
+          </select>
+          {person && <button type="button" className="tasks-person-clear" aria-label="Show everyone’s tasks" title="Show everyone’s tasks" onClick={() => setPerson('')}><Icon name="close" size={14} /></button>}
+        </label>
         <NotificationCenter onNavigate={(notification) => { if (data.tasks.some((task) => task.id === notification.entity?.id)) setSelectedId(notification.entity.id); }} />
         <div className="pl-views" role="tablist" aria-label="Layout">
           <button type="button" role="tab" aria-selected={view === 'agenda'} className={view === 'agenda' ? 'on' : ''} onClick={() => setView('agenda')}><Icon name="viewList" size={17} /><span>Agenda</span></button>
@@ -649,8 +665,8 @@ export default function Tasks({ user, startTask, onClose }) {
                   {!groups.length && (
                     <div className="pl-clear">
                       <Icon name="checkCircle" size={30} />
-                      <strong>{query ? 'No tasks match your search' : lens === 'today' ? 'Nothing due today' : lens === 'done' ? 'Nothing completed yet' : 'All clear'}</strong>
-                      <span>{query ? 'Try a different word.' : lens === 'today' ? 'Tasks assigned to you that are due today or overdue show up here.' : 'Add a task above to get started.'}</span>
+                      <strong>{query || person ? 'No tasks match your filters' : lens === 'today' ? 'Nothing due today' : lens === 'done' ? 'Nothing completed yet' : 'All clear'}</strong>
+                      <span>{query || person ? 'Try a different word or person.' : lens === 'today' ? 'Tasks assigned to you that are due today or overdue show up here.' : 'Add a task above to get started.'}</span>
                     </div>
                   )}
                 </div>
