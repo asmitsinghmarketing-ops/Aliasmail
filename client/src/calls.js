@@ -39,8 +39,9 @@ const SCREEN_BITRATE = 1_200_000;
 const OFFLINE_NOTICE = 'You’re offline. The call will reconnect when your connection is back.';
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const browserNavigator = typeof navigator === 'undefined' ? {} : navigator;
+const IS_MOBILE_DEVICE = /Android|iPhone|iPad|iPod|Mobile/i.test(browserNavigator.userAgent || '');
 const DEVICE_VIDEO_LIMIT = recommendedCameraLimit({
-  mobile: /Android|iPhone|iPad|iPod|Mobile/i.test(browserNavigator.userAgent || ''),
+  mobile: IS_MOBILE_DEVICE,
   cores: browserNavigator.hardwareConcurrency,
   memory: browserNavigator.deviceMemory,
   saveData: browserNavigator.connection?.saveData,
@@ -292,7 +293,14 @@ const micOptions = (deviceId, exact = true) => ({
   channelCount: { ideal: 1 },
   ...deviceConstraint(deviceId, exact),
 });
-const cameraOptions = (deviceId, exact = true) => ({ width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 }, ...deviceConstraint(deviceId, exact) });
+// Encoding 720p/30 while also decoding a gallery is expensive in Android WebView and mobile
+// browsers. A 540p/20 camera remains clear in phone-sized tiles and leaves CPU for smooth audio/UI.
+const cameraOptions = (deviceId, exact = true) => ({
+  width: { ideal: IS_MOBILE_DEVICE ? 960 : 1280 },
+  height: { ideal: IS_MOBILE_DEVICE ? 540 : 720 },
+  frameRate: IS_MOBILE_DEVICE ? { ideal: 20, max: 24 } : { ideal: 24, max: 30 },
+  ...deviceConstraint(deviceId, exact),
+});
 
 /* The microphone, speaker and camera picked last time, kept on this computer for the next call. */
 const DEVICES_KEY = 'aliasmail:call-devices';
@@ -701,25 +709,23 @@ function updateSfuVideoLimit(quality, diagnostics, now = Date.now()) {
   return sfuVideoLimit;
 }
 
-function recordSfuUsage(holders, samples) {
-  if (!samples.some(Boolean)) return;
+function nextSfuUsage(holders, samples) {
+  if (!samples.some(Boolean)) return null;
   const previous = state.mediaUsage;
   const add = (role, direction, kind) => holders.reduce((total, holder, index) => {
     if (holder.role !== role) return total;
     return total + (samples[index]?.[`${direction}${kind}Bytes`] || 0);
   }, 0);
   const now = Date.now();
-  set({
-    mediaUsage: {
-      transport: 'cloudflare-sfu',
-      startedAt: previous?.startedAt || now,
-      updatedAt: now,
-      receivedAudioBytes: (previous?.receivedAudioBytes || 0) + add('subscriber', 'received', 'Audio'),
-      receivedVideoBytes: (previous?.receivedVideoBytes || 0) + add('subscriber', 'received', 'Video'),
-      sentAudioBytes: (previous?.sentAudioBytes || 0) + add('publisher', 'sent', 'Audio'),
-      sentVideoBytes: (previous?.sentVideoBytes || 0) + add('publisher', 'sent', 'Video'),
-    },
-  });
+  return {
+    transport: 'cloudflare-sfu',
+    startedAt: previous?.startedAt || now,
+    updatedAt: now,
+    receivedAudioBytes: (previous?.receivedAudioBytes || 0) + add('subscriber', 'received', 'Audio'),
+    receivedVideoBytes: (previous?.receivedVideoBytes || 0) + add('subscriber', 'received', 'Video'),
+    sentAudioBytes: (previous?.sentAudioBytes || 0) + add('publisher', 'sent', 'Audio'),
+    sentVideoBytes: (previous?.sentVideoBytes || 0) + add('publisher', 'sent', 'Video'),
+  };
 }
 
 async function reportQualityTelemetry() {
@@ -766,7 +772,7 @@ async function sampleNetwork() {
       return holder;
     });
     const samples = await Promise.all(holders.map((holder) => sampleConnection(holder).catch(() => null)));
-    recordSfuUsage(holders, samples);
+    const mediaUsage = nextSfuUsage(holders, samples);
     const qualities = holders.filter(({ pc }) => pc.connectionState === 'connected').map((holder) => holder.network?.quality || 'unknown');
     const networkQuality = qualities.includes('poor') ? 'poor' : qualities.includes('fair') ? 'fair' : qualities.includes('good') ? 'good' : 'unknown';
     const previousVideoLimit = effectiveSfuVideoLimit();
@@ -783,11 +789,6 @@ async function sampleNetwork() {
       sfuCameraHealthySamples,
     );
     const mediaDiagnostics = { ...baseDiagnostics, cameraLayerQuality: sfuCameraQuality };
-    if (state.networkQuality !== networkQuality || state.videoReceiveLimit !== effectiveVideoReceiveLimit) {
-      set({ networkQuality, videoReceiveLimit: effectiveVideoReceiveLimit, mediaDiagnostics });
-    } else {
-      set({ mediaDiagnostics });
-    }
     if (sfu && state.call
       && (effectiveVideoReceiveLimit !== previousVideoLimit || sfuCameraQuality !== previousCameraQuality)) {
       sfu.sync(state.call, sfuVideoPriority, effectiveVideoReceiveLimit, sfuCameraQuality, sfuVisibleVideoIds).catch(() => {});
@@ -795,7 +796,14 @@ async function sampleNetwork() {
     sfu?.tunePublisher(networkQuality, baseDiagnostics);
     await Promise.all([...connections.values()].map((connection) => sampleConnection(connection).catch(() => null)));
     tuneSenders();
-    publishPeers();
+    // Publish stats, usage and peer state together. This used to redraw the complete meeting two
+    // or three times per sample, which was visible as a periodic hitch on phones.
+    publishPeers({
+      networkQuality,
+      videoReceiveLimit: effectiveVideoReceiveLimit,
+      mediaDiagnostics,
+      ...(mediaUsage && { mediaUsage }),
+    });
     return;
   }
   const samples = await Promise.all([...connections.values()].map((connection) => sampleConnection(connection).catch(() => null)));
@@ -804,8 +812,7 @@ async function sampleNetwork() {
     .filter((connection) => connection.pc.connectionState === 'connected')
     .map((connection) => connection.network?.quality || 'unknown');
   const networkQuality = qualities.includes('poor') ? 'poor' : qualities.includes('fair') ? 'fair' : qualities.includes('good') ? 'good' : 'unknown';
-  publishPeers();
-  set({ networkQuality, mediaDiagnostics: summarizeMediaDiagnostics(samples, networkQuality, sfuVideoLimit) });
+  publishPeers({ networkQuality, mediaDiagnostics: summarizeMediaDiagnostics(samples, networkQuality, sfuVideoLimit) });
 }
 
 function limitBitrate(sender, maxBitrate) {
@@ -952,7 +959,7 @@ async function handleSignal(connection, data) {
   }
 }
 
-function publishPeers() {
+function publishPeers(patch = {}) {
   if (!state.call) return;
   if (usesSfu()) {
     const pcs = sfu?.peerConnections() || [];
@@ -984,7 +991,7 @@ function publishPeers() {
         ...peer,
         connection: media.audio || media.camera || media.screen ? 'connected' : connected ? 'connected' : connecting ? 'connecting' : 'new',
         stuck: false,
-        networkQuality: state.networkQuality,
+        networkQuality: patch.networkQuality ?? state.networkQuality,
         networkRttMs: 0,
         packetLoss: 0,
         audio: media.audio || null,
@@ -1002,7 +1009,7 @@ function publishPeers() {
       : `Can’t connect to ${stuckNames.join(', ')} yet. Try another network if this continues.`;
     const pathRecovered = !peers.some((peer) => peer.stuck)
       && /^(The connection to|Can’t connect to)/.test(state.notice || '');
-    set({ peers, ...((bridgeRecovered || pathRecovered) && { notice: '' }), ...(stuckNames.length && { notice: stuckNotice }) });
+    set({ ...patch, peers, ...((bridgeRecovered || pathRecovered) && { notice: '' }), ...(stuckNames.length && { notice: stuckNotice }) });
     return;
   }
   const stuckNames = [];
@@ -1035,6 +1042,7 @@ function publishPeers() {
   const pathRecovered = !peers.some((peer) => peer.stuck)
     && /^(The connection to|Can’t connect to)/.test(state.notice || '');
   set({
+    ...patch,
     peers,
     ...((backupRecovered || pathRecovered) && { notice: '' }),
     ...(stuckNames.length && { notice: stuckNotice }),

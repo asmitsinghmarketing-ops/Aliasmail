@@ -4058,3 +4058,17 @@ tr:hover .copy-btn, .copy-btn:focus-visible { opacity: 1; }
 .notes-compose-row > .notes-send { grid-row: 2; grid-column: 4; width: 36px; height: 36px; border-radius: 8px; }
 .notes-compose-row .icon-btn { width: 34px; height: 34px; border-radius: 8px; color: #616771; }
 .notes-compose-row .icon-btn:hover { background: #f1f3f6; color: var(--text); }
+
+/* Android WebView has to composite backdrop blur again whenever content underneath scrolls or a
+   video frame changes. Solid translucent surfaces keep the native app responsive on modest GPUs. */
+html.native-android .compose-mobile .cm-format,
+html.native-android .message .reply-bar,
+html.native-android .task-drawer-backdrop,
+html.native-android .nex-background-listener,
+html.native-android .nex-assistant .ai-head,
+html.native-android .nex-assistant .ai-box,
+html.native-android .app:not(.admin-app) .sidebar-backdrop,
+html.native-android .settings-page .settings-foot {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}

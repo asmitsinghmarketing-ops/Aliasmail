@@ -89,6 +89,7 @@ export function mediaStatsDelta(reports, previous = new Map()) {
     sentVideoWidth: 0,
     sentVideoHeight: 0,
     jitterMs: 0,
+    videoBufferMs: 0,
     qualityLimitationReason: '',
   };
   const receiveFps = [];
@@ -126,6 +127,10 @@ export function mediaStatsDelta(reports, previous = new Map()) {
       const direction = report.type === 'inbound-rtp' ? 'received' : 'sent';
       delta[`${direction}${kind[0].toUpperCase()}${kind.slice(1)}Bytes`] += amount;
     }
+    // RTP interarrival jitter is the network signal; audio is the steadiest stream to read it from.
+    if (report.type === 'inbound-rtp' && Number(report.jitter) >= 0) {
+      delta.jitterMs = Math.max(delta.jitterMs, Number(report.jitter) * 1000);
+    }
     if (kind !== 'video') continue;
 
     const width = Number(report.frameWidth) || 0;
@@ -140,10 +145,11 @@ export function mediaStatsDelta(reports, previous = new Map()) {
       delta.videoDecodeTimeMs += counterDelta('totalDecodeTime') * 1000;
       delta.videoWidth = Math.max(delta.videoWidth, width);
       delta.videoHeight = Math.max(delta.videoHeight, height);
-      if (Number(report.jitter) >= 0) delta.jitterMs = Math.max(delta.jitterMs, Number(report.jitter) * 1000);
+      // Playout buffering is intentional delay (often 100 ms+ for video), not network jitter, so it
+      // is kept separate and never feeds the good/fair/poor rating.
       const emitted = counterDelta('jitterBufferEmittedCount');
       const bufferDelay = counterDelta('jitterBufferDelay');
-      if (emitted > 0) delta.jitterMs = Math.max(delta.jitterMs, bufferDelay / emitted * 1000);
+      if (emitted > 0) delta.videoBufferMs = Math.max(delta.videoBufferMs, bufferDelay / emitted * 1000);
       const elapsedMs = Number(report.timestamp) - Number(old?.timestamp);
       const fps = Number(report.framesPerSecond);
       if (Number.isFinite(fps) && fps >= 0) receiveFps.push(fps);
@@ -200,7 +206,9 @@ export function recommendedCameraLimit({ mobile = false, cores, memory, saveData
   const cpu = Number.isFinite(Number(cores)) ? Number(cores) : 8;
   const ram = Number.isFinite(Number(memory)) ? Number(memory) : 8;
   if (saveData) return 3;
-  if (mobile) return cpu <= 4 || ram <= 4 ? 3 : 4;
+  // Three simultaneous camera decoders is a safer ceiling for Android WebView/iOS Safari. The
+  // active speaker is always first, and switching subscriptions is cheaper than dropping UI frames.
+  if (mobile) return 3;
   if (cpu <= 4 || ram <= 4) return 6;
   return MAX_REMOTE_CAMERAS;
 }

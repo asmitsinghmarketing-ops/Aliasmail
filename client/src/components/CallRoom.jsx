@@ -478,6 +478,11 @@ function useGalleryMotion(ref, tiles, fit) {
     const root = ref.current;
     if (!root) return undefined;
     const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const constrained = window.matchMedia?.('(max-width: 760px), (pointer: coarse)').matches;
+    if (reduced || constrained) {
+      previous.current.clear();
+      return undefined;
+    }
     const next = new Map();
     const animations = [];
     root.querySelectorAll('[data-tile-key]').forEach((element) => {
@@ -485,7 +490,7 @@ function useGalleryMotion(ref, tiles, fit) {
       const rect = element.getBoundingClientRect();
       next.set(key, rect);
       const old = previous.current.get(key);
-      if (!old || reduced || !rect.width || !rect.height) return;
+      if (!old || !rect.width || !rect.height) return;
       const dx = old.left - rect.left;
       const dy = old.top - rect.top;
       const sx = old.width / rect.width;

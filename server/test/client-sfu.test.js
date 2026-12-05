@@ -413,6 +413,26 @@ test('video diagnostics calculate frame, freeze, decode, and jitter deltas', () 
   assert.equal(next.delta.qualityLimitationReason, 'bandwidth');
 });
 
+test('video playout buffering is reported separately and never counted as network jitter', () => {
+  const deltaOf = cloudflareSfuInternals.mediaStatsDelta;
+  const report = (emitted, delay, jitter) => new Map([
+    ['video-in', {
+      id: 'video-in', type: 'inbound-rtp', kind: 'video', timestamp: emitted * 100, bytesReceived: emitted,
+      framesDecoded: emitted, jitter, jitterBufferEmittedCount: emitted, jitterBufferDelay: delay,
+    }],
+    ['audio-in', {
+      id: 'audio-in', type: 'inbound-rtp', kind: 'audio', timestamp: emitted * 100, bytesReceived: emitted,
+      jitter: 0.008,
+    }],
+  ]);
+  const first = deltaOf(report(100, 15, 0.004));
+  // 100 frames held for 18 s in total: 180 ms of intentional buffering on a calm network.
+  const next = deltaOf(report(200, 33, 0.005), first.totals);
+
+  assert.equal(next.delta.videoBufferMs, 180);
+  assert.equal(next.delta.jitterMs, 8);
+});
+
 test('adaptive camera limits downshift for poor conditions and recover slowly', () => {
   const { adaptiveCameraLimit } = cloudflareSfuInternals;
   const healthy = {
@@ -475,7 +495,7 @@ test('camera budget accounts for device capacity and data saver', () => {
 
   assert.equal(choose({ cores: 12, memory: 16 }), 9);
   assert.equal(choose({ cores: 4, memory: 8 }), 6);
-  assert.equal(choose({ mobile: true, cores: 8, memory: 8 }), 4);
+  assert.equal(choose({ mobile: true, cores: 8, memory: 8 }), 3);
   assert.equal(choose({ mobile: true, cores: 4, memory: 4 }), 3);
   assert.equal(choose({ cores: 12, memory: 16, saveData: true }), 3);
 });

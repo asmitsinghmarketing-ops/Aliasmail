@@ -781,8 +781,20 @@
 .nx-top-btn { border-radius: 12px; }
 
 .nx-tile.speaking { box-shadow: 0 0 0 3px var(--nx-accent), 0 0 28px rgb(138 180 248 / 30%); }
-.nx-tile-speaking { position: absolute; z-index: 2; top: 12px; left: 12px; height: 26px; display: inline-flex; align-items: center; padding: 0 10px; border-radius: 8px; background: rgb(138 180 248 / 22%); color: #d7e5ff; font-size: 12px; font-weight: 600; backdrop-filter: blur(6px); }
-.nx-tile-name { background: rgb(0 0 0 / 70%); backdrop-filter: blur(6px); }
+.nx-tile-speaking { position: absolute; z-index: 2; top: 12px; left: 12px; height: 26px; display: inline-flex; align-items: center; padding: 0 10px; border-radius: 8px; background: rgb(32 48 72 / 94%); color: #d7e5ff; font-size: 12px; font-weight: 600; }
+/* Blurring every label over multiple moving videos forces continuous GPU recomposition. A nearly
+   opaque label is equally readable and substantially smoother in mobile browsers and WebViews. */
+.nx-tile-name { background: rgb(0 0 0 / 88%); }
+
+@media (max-width: 760px), (pointer: coarse) {
+  /* Phones benefit more from immediate stable layouts than from FLIP/entrance animation while
+     several hardware video surfaces are changing underneath them. */
+  .nx-gallery-inner, .nx-tile, .nx-tile video, .nx-stage-split, .nx-strip, .nx-pip {
+    transition-duration: .01ms !important;
+  }
+  .nx-tile { animation: none; }
+  .nx-tile.speaking .nx-tile-ring, .nx-tile-bars.on i { animation: none; }
+}
 
 .nx-tabs { flex: 1; display: flex; gap: 4px; padding: 3px; border-radius: 11px; background: var(--nx-bg); }
 .nx-tabs button { position: relative; flex: 1; height: 34px; padding: 0 6px; border: 0; border-radius: 9px; background: none; color: var(--nx-muted); font-size: 13px; font-weight: 600; white-space: nowrap; }
