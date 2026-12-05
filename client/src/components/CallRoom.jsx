@@ -1,7 +1,7 @@
 // The call on screen: everyone's pictures, chat, reactions, the controls, and a small version to
 // keep working in. Layout adapts to the window: a gallery that fills the space for any number of
 // people, a spotlight with a filmstrip, a presenter view, and a phone-style 1:1.
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { Capacitor } from '@capacitor/core';
 import { api } from '../api.js';
@@ -21,8 +21,10 @@ import Avatar from './Avatar.jsx';
 import { colorFor } from '../format.js';
 import Icon from './Icon.jsx';
 import { notesPath, readNotes, watchNotes, writeMeta, writeNotes } from '../meetingNotes.js';
+import { boardMeta, markBoardSeen, subscribeBoardMeta } from '../meetingBoard.js';
 
 const MeetingNotes = lazy(() => import('./MeetingNotes.jsx'));
+const Whiteboard = lazy(() => import('./Whiteboard.jsx'));
 
 /**
  * A person's name for the call screen. Someone without a display name arrives as their email
@@ -937,6 +939,7 @@ const SHORTCUTS = [
   ['F', 'Full screen'],
   ['P', 'Pop out video'],
   ['N', 'Open or close my notes'],
+  ['W', 'Open or close the whiteboard'],
   ['Esc', 'Close a panel or menu'],
 ];
 
@@ -1263,6 +1266,8 @@ export default function CallRoom({ state }) {
   const [layout, setLayoutState] = useState(readLayout);
   const phone = usePhone();
   const [pinned, setPinned] = useState(null);
+  const [boardOpen, setBoardOpen] = useState(false);
+  const board = useSyncExternalStore(subscribeBoardMeta, boardMeta);
   const [hideSelf, setHideSelf] = useState(false);
   const [swapped, setSwapped] = useState(false); // 1:1: you big, them small
   const [fullscreen, setFullscreen] = useState(false);
@@ -1510,6 +1515,7 @@ export default function CallRoom({ state }) {
       if (key === 'f' && !mod && !event.altKey && canFullscreen) { toggleFullscreen(); return; }
       if (key === 'p' && !mod && !event.altKey && pipSupported) { void popOutRef.current(); return; }
       if (key === 'n' && !mod && !event.altKey) { event.preventDefault(); togglePanel('notes'); return; }
+      if (key === 'w' && !mod && !event.altKey) { event.preventDefault(); setBoardOpen((open) => !open); return; }
       if (event.code === 'Space' && !event.repeat && !event.target?.closest?.('button, a')) {
         const now = latest.current;
         if (now.muted && now.micAvailable) {
@@ -1693,7 +1699,8 @@ export default function CallRoom({ state }) {
   const canRequestControl = Boolean(presenter && !presenter.isMe && !presenter.guest && !state.guest && (!control || control.role === 'controller'));
   const asking = control?.role === 'controller' && control.status === 'asking' && control.peer === presenter?.id;
   const controlling = control?.role === 'controller' && control.status === 'on' && control.peer === presenter?.id;
-  const view = presenter ? 'present'
+  const view = boardOpen ? 'board'
+    : presenter ? 'present'
     : pinnedTile ? 'spotlight'
       : layout === 'spotlight' && tiles.length > 1 ? 'spotlight'
         : layout !== 'grid' && solo ? 'solo'
@@ -1868,7 +1875,16 @@ export default function CallRoom({ state }) {
 
   const onlyMe = !hideSelf || tiles.length === 1;
   let stage;
-  if (view === 'present') {
+  if (view === 'board') {
+    stage = (
+      <div className="nx-stage-split nx-board-split">
+        <Suspense fallback={<div className="nx-board" />}>
+          <Whiteboard title={call.title || (call.code ? `Meeting ${call.code}` : 'Meeting')} onClose={() => setBoardOpen(false)} />
+        </Suspense>
+        <Filmstrip tiles={shownTiles} pinned={pinned} onPin={(key) => { setBoardOpen(false); togglePin(key); }} />
+      </div>
+    );
+  } else if (view === 'present') {
     stage = (
       <div className="nx-stage-split">
         <div className={`nx-screen ${controlling ? 'controlling' : ''}`}>
@@ -1954,6 +1970,15 @@ export default function CallRoom({ state }) {
   }
   if (state.sharing) toasts.push(<div key="sharing" className="nx-toast live" role="status"><Icon name="screenShare" size={18} /><span>You’re presenting to everyone</span><button type="button" className="nx-btn small" onClick={toggleScreen}>Stop presenting</button></div>);
   if (tip) toasts.push(<div key="tip" className="nx-toast" role="status"><Icon name="info" size={18} /><span>{tip}</span><button type="button" className="nx-icon-btn" aria-label="Dismiss" onClick={() => setTip('')}><Icon name="close" size={17} /></button></div>);
+  if (board.unseen && !boardOpen) {
+    toasts.push(
+      <div key="board" className="nx-toast" role="status">
+        <Icon name="whiteboard" size={18} /><span>{board.lastBy ? <><b>{board.lastBy}</b> is drawing on the whiteboard</> : 'Someone is drawing on the whiteboard'}</span>
+        <button type="button" className="nx-btn small primary" onClick={() => setBoardOpen(true)}>Open</button>
+        <button type="button" className="nx-icon-btn" aria-label="Dismiss" onClick={markBoardSeen}><Icon name="close" size={17} /></button>
+      </div>,
+    );
+  }
   if (talking) toasts.push(<div key="ptt" className="nx-toast live" role="status"><Icon name="mic" size={18} /><span>Talking — release Space to mute</span></div>);
 
   return (
@@ -2124,6 +2149,7 @@ export default function CallRoom({ state }) {
           <DockButton icon={state.cameraOn ? 'videocam' : 'videocamOff'} label={state.cameraOn ? `Turn camera off (${MOD} + E)` : `Turn camera on (${MOD} + E)`} text="Camera" state={state.cameraOn ? '' : 'off'} onClick={toggleCamera} aria-pressed={!state.cameraOn} />
           <span className="nx-ctl-sep nx-only-desktop" aria-hidden="true" />
           <DockButton icon="screenShare" label={state.sharing ? 'Stop presenting' : canShareScreen() ? 'Share your screen' : 'Present a screen capture'} text={state.sharing ? 'Stop' : canShareScreen() ? 'Share' : 'Present'} state={state.sharing ? 'on' : ''} onClick={share} aria-pressed={state.sharing} />
+          <DockButton icon="whiteboard" label={boardOpen ? 'Close the whiteboard (W)' : 'Open the whiteboard (W)'} text="Board" className="nx-only-desktop" state={boardOpen ? 'on' : ''} badge={board.unseen && !boardOpen ? 1 : 0} onClick={() => setBoardOpen((open) => !open)} aria-pressed={boardOpen} />
           <DockButton icon="mood" label="Send a reaction" text="React" className="nx-only-desktop" state={menu === 'react' ? 'on' : ''} onClick={() => setMenu(menu === 'react' ? null : 'react')} aria-expanded={menu === 'react'} />
           <DockButton icon="hand" label={state.hand ? 'Lower hand' : `Raise hand (${MOD} + Alt + H)`} text={state.hand ? 'Lower' : 'Raise'} state={state.hand ? 'on hand' : ''} className="nx-only-desktop" onClick={toggleHand} aria-pressed={state.hand} />
           <DockButton icon="chat" label="Chat" text="Chat" state={panel === 'chat' ? 'on' : ''} badge={panel === 'chat' ? 0 : state.unread} className="nx-only-mobile" onClick={() => togglePanel('chat')} />
@@ -2167,6 +2193,7 @@ export default function CallRoom({ state }) {
                 <button type="button" onClick={() => { setPanel('people'); setMenu(null); }}><Icon name="people" size={22} /><span>People</span>{peopleBadge > 0 && <span className="nx-badge">{peopleBadge}</span>}</button>
               </div>
               <MenuItem icon="edit" label="My notes" className="nx-only-mobile" onClick={() => { setPanel('notes'); setMenu(null); }} />
+              <MenuItem icon="whiteboard" label={boardOpen ? 'Close whiteboard' : 'Whiteboard'} className="nx-only-mobile" badge={board.unseen && !boardOpen ? 1 : 0} onClick={() => { setBoardOpen((open) => !open); setMenu(null); }} />
               {pipSupported && <MenuItem icon="expand" label="Pop out video" hint="P" className="nx-only-desktop" onClick={popOut} />}
               <MenuItem icon="image" label="Present a photo or screenshot" onClick={() => { setMenu(null); picturePicker.current?.click(); }} />
               {recordingSupported() && !state.guest && <MenuItem icon="record" label={state.recording ? 'Stop recording' : 'Record meeting'} className={state.recording ? 'danger' : ''} onClick={toggleRecording} />}

@@ -11,6 +11,7 @@ import {
   adaptiveCameraQuality, recommendedCameraLimit, cameraPolicyLimit,
 } from './cloudflareSfu.js';
 import { notify as notifyLive, subscribe as subscribeLive } from './live.js';
+import { applyBoardOp, replaceBoard, resetBoard } from './meetingBoard.js';
 import { canNativeScreenShare, startNativeScreenShare } from './nativeScreenShare.js';
 
 const SLOTS = ['audio', 'camera', 'screen'];
@@ -1124,6 +1125,8 @@ function tearDown() {
   clearInterval(qualityTelemetryTimer);
   qualityTelemetryTimer = null;
   qualityReconnects = 0;
+  boardSends = Promise.resolve();
+  resetBoard();
   stopLive?.();
   stopLive = null;
   [...connections.keys()].forEach(disconnect);
@@ -1227,6 +1230,9 @@ function onLive(message) {
   if (message.type === 'call-room') applyCall(message.call, message.iceServers);
   else if (message.type === 'call-signal' && message.id === state.call?.id && message.to === state.me && message.data?.chat) {
     addChat([message.data.chat], !chatOpen);
+  } else if (message.type === 'call-signal' && message.id === state.call?.id && message.to === state.me && message.data?.board) {
+    const byName = state.call.peers?.find((peer) => peer.id === message.data.board.by)?.name || '';
+    applyBoardOp(message.data.board, { remote: true, byName });
   } else if (message.type === 'call-signal' && message.id === state.call?.id && message.to === state.me) {
     if (!needsP2p(message.from)) return;
     const connection = connect(message.from);
@@ -1234,6 +1240,7 @@ function onLive(message) {
   } else if (message.type === 'open' && state.call) {
     // Back online after a dropped connection: catch up on anything missed meanwhile.
     transport?.refresh?.().then(applyCall).catch(() => {});
+    loadBoard();
   }
 }
 
@@ -1271,6 +1278,8 @@ function enter({ call, peerId, iceServers: servers }, notice, via, { muted = fal
   sendState();
   keepAwake();
   loadChat();
+  resetBoard();
+  loadBoard();
 }
 
 /* ---------------------------------- chat and reactions ---------------------------------- */
@@ -1318,6 +1327,35 @@ export function resendChat(id) {
   if (!failed) return;
   set({ chat: state.chat.filter((message) => message.id !== id) });
   void sendChat(failed.text);
+}
+
+/* ---------------------------------- whiteboard ---------------------------------- */
+
+let boardSends = Promise.resolve();
+
+/** Everything drawn so far (after joining, or after the connection came back). */
+function loadBoard() {
+  const call = state.call?.id;
+  transport?.post('/board/history', { peerId: state.me })
+    .then((result) => { if (state.call?.id === call) replaceBoard(result?.strokes || []); })
+    .catch(() => {});
+}
+
+/**
+ * Send one whiteboard change (already shown on this window's board). Changes go one at a time so
+ * the pieces of a stroke arrive in order. Resolves false when the server refused or was unreachable.
+ */
+export function sendBoard(op) {
+  if (state.phase !== 'in-call' || !transport) return Promise.resolve(false);
+  const via = transport;
+  const peerId = state.me;
+  const sent = boardSends.then(() => via.post('/board', { peerId, ...op })).then(() => true, (err) => {
+    // The shared copy is the truth: show it again rather than a board only this window has.
+    loadBoard();
+    throw err;
+  });
+  boardSends = sent.catch(() => {});
+  return sent;
 }
 
 export const REACTIONS = ['👍', '❤️', '😂', '😮', '👏', '🎉', '🙏', '🤔'];

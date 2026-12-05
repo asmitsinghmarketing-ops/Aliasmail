@@ -151,6 +151,34 @@ test('a call rings, connects, passes connection details between windows, and end
   const history = await json('john', `/calls/${started.call.id}/chat/history`, { peerId: started.peerId });
   assert.deepEqual(history.items.map((item) => item.text), ['Hello team']);
 
+  // Whiteboard: a stroke grows in pieces, reaches the others live, and is kept for late joiners.
+  const board = (who, peerId, body) => call(who, `/calls/${started.call.id}/board`, { peerId, ...body });
+  const boardHistory = (who, peerId) => json(who, `/calls/${started.call.id}/board/history`, { peerId });
+  assert.equal((await board('mary', joined.peerId, { op: 'draw', stroke: { id: 'bad id!', points: [1, 2] } })).status, 400);
+  assert.equal((await board('mary', joined.peerId, { op: 'draw', stroke: { id: 'stroke-1', points: [1, 2, 3] } })).status, 400);
+  assert.equal((await board('mary', joined.peerId, {
+    op: 'draw', stroke: { id: 'stroke-1', tool: 'pen', color: '#e53935', size: 6, points: [10, 20, 99999, -5] },
+  })).status, 204);
+  const drawn = await waitFor(john.got, (m) => m.type === 'call-signal' && m.data?.board?.op === 'draw');
+  assert.deepEqual([drawn.data.board.by, drawn.data.board.stroke.points], [joined.peerId, [10, 20, 1600, 0]]);
+  assert.equal((await board('mary', joined.peerId, { op: 'draw', stroke: { id: 'stroke-1', points: [30, 40] } })).status, 204);
+  // Nobody else can add to someone's line.
+  assert.equal((await board('john', started.peerId, { op: 'draw', stroke: { id: 'stroke-1', points: [50, 60] } })).status, 409);
+  assert.equal((await board('john', started.peerId, { op: 'draw', stroke: { id: 'stroke-2', color: 'javascript:', points: [5, 5] } })).status, 204);
+  let saved = await boardHistory('john', started.peerId);
+  assert.deepEqual([saved.width, saved.height], [1600, 900]);
+  assert.deepEqual(saved.strokes.map((stroke) => [stroke.id, stroke.color, stroke.points]), [
+    ['stroke-1', '#e53935', [10, 20, 1600, 0, 30, 40]],
+    ['stroke-2', '#202124', [5, 5]],
+  ]);
+  assert.equal((await board('mary', joined.peerId, { op: 'erase', ids: ['stroke-1'] })).status, 204);
+  saved = await boardHistory('mary', joined.peerId);
+  assert.deepEqual(saved.strokes.map((stroke) => stroke.id), ['stroke-2']);
+  assert.equal((await board('john', started.peerId, { op: 'clear' })).status, 204);
+  const cleared = await waitFor(mary.got, (m) => m.type === 'call-signal' && m.data?.board?.op === 'clear');
+  assert.equal(cleared.data.board.by, started.peerId);
+  assert.deepEqual((await boardHistory('john', started.peerId)).strokes, []);
+
   // When one of two leaves, the call is over for the other.
   await call('mary', `/calls/${started.call.id}/leave`, { peerId: joined.peerId });
   const over = await waitFor(john.got, (m) => m.type === 'call-room' && m.call.status === 'ended');

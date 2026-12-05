@@ -597,6 +597,91 @@ function postChat(call, peerId, peer, body) {
   return message;
 }
 
+/* Whiteboard: one shared board per call, kept with the call (like chat) so late joiners and windows
+   that reconnect see everything drawn so far. Strokes use a fixed 1600×900 space so every screen
+   size draws the same picture. A stroke grows in pieces while it is being drawn, so others see it
+   appear live. Anyone in the call can draw, erase or clear. Gone when the call ends. */
+export const BOARD_WIDTH = 1600;
+export const BOARD_HEIGHT = 900;
+export const BOARD_COLORS = ['#202124', '#e53935', '#1e88e5', '#43a047', '#fb8c00', '#8e24aa', '#fdd835'];
+const BOARD_TOOLS = ['pen', 'highlighter'];
+const BOARD_MAX_STROKES = 2000;
+const BOARD_MAX_POINTS = 4000; // per stroke
+const BOARD_MAX_TOTAL_POINTS = 400_000; // per board: a full board is still a few MB at most
+const BOARD_BURST = 120; // operations per BOARD_BURST_MS from one window (a stroke sends ~5 a second)
+const BOARD_BURST_MS = 10_000;
+const BOARD_STROKE_ID = /^[\w-]{6,40}$/;
+
+function boardPoints(raw) {
+  if (!Array.isArray(raw) || raw.length % 2 || raw.length > BOARD_MAX_POINTS * 2) throw new HttpError(400, 'Invalid drawing');
+  return raw.map((value, index) => {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) throw new HttpError(400, 'Invalid drawing');
+    const max = index % 2 ? BOARD_HEIGHT : BOARD_WIDTH;
+    return Math.round(Math.max(0, Math.min(max, numeric)) * 10) / 10;
+  });
+}
+
+function postBoard(call, peerId, peer, body) {
+  const now = Date.now();
+  peer.boardTimes = (peer.boardTimes || []).filter((at) => now - at < BOARD_BURST_MS);
+  if (peer.boardTimes.length >= BOARD_BURST) throw new HttpError(429, 'Slow down a little on the whiteboard');
+  peer.boardTimes.push(now);
+  const board = (call.board ||= { strokes: [], points: 0 });
+  let op;
+  if (body?.op === 'draw') {
+    const input = body.stroke || {};
+    const id = String(input.id || '');
+    if (!BOARD_STROKE_ID.test(id)) throw new HttpError(400, 'Invalid drawing');
+    const points = boardPoints(input.points);
+    if (board.points + points.length / 2 > BOARD_MAX_TOTAL_POINTS) throw new HttpError(409, 'The whiteboard is full. Erase or clear something first.');
+    const existing = board.strokes.find((stroke) => stroke.id === id);
+    if (existing) {
+      // Only the window drawing a stroke can add to it.
+      if (existing.by !== peerId) throw new HttpError(409, 'Invalid drawing');
+      if (existing.points.length + points.length > BOARD_MAX_POINTS * 2) throw new HttpError(400, 'That line is too long');
+      existing.points.push(...points);
+      board.points += points.length / 2;
+      op = { op: 'draw', stroke: { ...existing, points } };
+    } else {
+      if (board.strokes.length >= BOARD_MAX_STROKES) throw new HttpError(409, 'The whiteboard is full. Erase or clear something first.');
+      const stroke = {
+        id,
+        by: peerId,
+        tool: BOARD_TOOLS.includes(input.tool) ? input.tool : 'pen',
+        color: BOARD_COLORS.includes(input.color) ? input.color : BOARD_COLORS[0],
+        size: Math.round(Math.max(1, Math.min(60, Number(input.size) || 4))),
+        points,
+        at: now,
+      };
+      board.strokes.push(stroke);
+      board.points += points.length / 2;
+      op = { op: 'draw', stroke };
+    }
+  } else if (body?.op === 'erase') {
+    const ids = new Set((Array.isArray(body.ids) ? body.ids : []).slice(0, 500).map(String));
+    if (!ids.size) throw new HttpError(400, 'Choose what to erase');
+    board.strokes = board.strokes.filter((stroke) => {
+      if (!ids.has(stroke.id)) return true;
+      board.points -= stroke.points.length / 2;
+      return false;
+    });
+    op = { op: 'erase', ids: [...ids] };
+  } else if (body?.op === 'clear') {
+    board.strokes = [];
+    board.points = 0;
+    op = { op: 'clear' };
+  } else {
+    throw new HttpError(400, 'Unknown whiteboard action');
+  }
+  op.by = peerId;
+  for (const [id, other] of call.peers) {
+    if (id !== peerId) callEvents.emit('signal', other.address, { id: call.id, from: peerId, to: id, data: { board: op } });
+  }
+}
+
+const boardHistory = (call) => ({ width: BOARD_WIDTH, height: BOARD_HEIGHT, strokes: call.board?.strokes || [] });
+
 /** Connection details for one other window in the same call, passed on without being read. */
 function relay(call, from, body) {
   const to = call.peers.get(String(body?.to || ''));
@@ -790,6 +875,17 @@ router.post('/:id/chat/history', (req, res) => {
   res.json({ items: call.chat || [] });
 });
 
+router.post('/:id/board', (req, res) => {
+  const { call, peerId, peer } = peerFor(req);
+  postBoard(call, peerId, peer, req.body);
+  res.status(204).end();
+});
+
+router.post('/:id/board/history', (req, res) => {
+  const { call } = peerFor(req);
+  res.json(boardHistory(call));
+});
+
 router.post('/:id/quality', qualityHandler(peerFor));
 
 router.post('/:id/signal', (req, res) => {
@@ -924,6 +1020,17 @@ guestRouter.post('/:code/chat', (req, res) => {
 guestRouter.post('/:code/chat/history', (req, res) => {
   const { call } = guestPeer(req);
   res.json({ items: call.chat || [] });
+});
+
+guestRouter.post('/:code/board', (req, res) => {
+  const { call, peerId, peer } = guestPeer(req);
+  postBoard(call, peerId, peer, req.body);
+  res.status(204).end();
+});
+
+guestRouter.post('/:code/board/history', (req, res) => {
+  const { call } = guestPeer(req);
+  res.json(boardHistory(call));
 });
 
 guestRouter.post('/:code/quality', qualityHandler(guestPeer));
